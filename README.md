@@ -81,7 +81,7 @@ Build the checker's capability probes separately if you need GPU checks:
 bash wincage/checker/src/build_tests.sh
 ```
 
-Outputs `test_sdl2_d3d11.exe`, `test_sdl2_opengl.exe`, and (if Qt is available) `test_qt_qpa.exe` into `wincage/checker/src/`. Neither binary set is committed to git; building from a git checkout means building both yourself. (A released wheel from `pip install wincage` already includes them prebuilt, see above.)
+Outputs `test_sdl2_d3d11.exe` and `test_sdl2_opengl.exe` into `wincage/checker/src/`. `test_qt_qpa.exe` is no longer built while the Qt probe is disabled (see Known Limitations). Neither binary set is committed to git; building from a git checkout means building both yourself. (A released wheel from `pip install wincage` already includes the SDL2 probes prebuilt, see above. It does not include `test_qt_qpa.exe`.)
 
 Install the Python package from the checkout:
 
@@ -251,6 +251,9 @@ WARNING: [same caveat as above]
 | `"rw"` | `FILE_GENERIC_READ` + `FILE_GENERIC_WRITE` | Same, plus writing those files. |
 | `"x"` | `FILE_TRAVERSE` | Passing through a directory to reach a path below it, without listing its contents. |
 | `"rx"` | `FILE_GENERIC_READ` + `FILE_TRAVERSE` | Listing a directory's contents. `"r"` alone can't: Windows denies a directory enumeration request unless traverse is granted too. |
+| `"rwx"` | `FILE_GENERIC_READ` + `FILE_GENERIC_WRITE` + `FILE_GENERIC_EXECUTE` | Reading, writing and running files. With `"grant"` on a directory, the target can run anything it can write there, so grant it narrowly. |
+
+Any other access string is rejected by `launch()` with a `SandboxError` at `CONFIG_VALIDATION`.
 
 `BrokerFile.mode` values:
 
@@ -258,7 +261,9 @@ WARNING: [same caveat as above]
 |---|---|---|
 | `"secure"` | Sets a DACL ACE on the existing file/directory for the container SID, no propagation. | A single existing file. |
 | `"grant"` | Sets a DACL ACE and propagates it across the existing tree under `path`. | A directory the target needs to browse or write into. |
-| `"inherit"` | Never touches the DACL. The host opens `path` with an inheritable handle and passes its value to the child as the environment variable `SANDBOX_HANDLE_<i>`, where `<i>` is that entry's index in `broker_files`. The child reads `SANDBOX_HANDLE_<i>` and casts it back to a `HANDLE` to use the file the host already opened. | A single file, when you'd rather not touch the filesystem ACL at all. |
+| `"inherit"` | Never touches the DACL. The host opens `path` with an inheritable handle and passes its value to the child as the environment variable `SANDBOX_HANDLE_<i>`, where `<i>` is that entry's index in `broker_files`. The child reads `SANDBOX_HANDLE_<i>` and casts it back to a `HANDLE` to use the file the host already opened. | A single file, when you'd rather not touch the filesystem ACL at all. Files only: `launch()` rejects `"inherit"` on a directory, since the host opens a single file handle. |
+
+Any other mode string is rejected by `launch()` with a `SandboxError` at `CONFIG_VALIDATION`.
 
 ### `wincage.checker`
 
@@ -325,13 +330,13 @@ This repo has three separate things that look like "tests":
   - no device/sensor access (camera, microphone, GPS, cellular)
   
   Any target process that needs these will fail under confinement, this is Windows' own AppContainer default/deny behavior, not a wincage bug. There's currently no `SandboxConfig` option to request specific capabilities. If your workload needs network or device access, don't enable AppContainer confinement for it, Job Object limits alone remain available without this restriction. Looking into adding support for this in the backlog below
-- **The Qt/QPA confinement probe (`qt_qpa`) is currently disabled.** `build_tests.sh` no longer builds `test_qt_qpa.exe`, and `run_gpu_checks()` reports it as `SKIP`. Building it produced a binary with an unresolved runtime DLL dependency (`STATUS_DLL_NOT_FOUND`) that persisted across multiple packaging approaches, including manual dependency copying and `windeployqt-qt5.exe`. This does not affect wincage's core functionality or the SDL2-based GPU checks (`sdl2_d3d11`, `sdl2_opengl`), which work correctly. Tracked as a backlog item below.
+- **The Qt/QPA confinement probe (`qt_qpa`) is currently disabled.** `build_tests.sh` no longer builds `test_qt_qpa.exe`, and `run_gpu_checks()` reports it as `SKIP`. Building it produced a binary with an unresolved runtime DLL dependency (`STATUS_DLL_NOT_FOUND`) that persisted across multiple packaging approaches, including manual dependency copying and `windeployqt-qt5.exe`. This does not affect wincage's core functionality or the SDL2-based GPU checks (`sdl2_d3d11`, `sdl2_opengl`), which work correctly. The wheel does not ship `test_qt_qpa.exe` either: the old binary fails with the same error, so it is left out until the probe is fixed. Tracked as a backlog item below.
 
 ## Backlog
 
 - Capability requests: AppContainer grants zero capabilities by default (no network, no device/sensor access), and there is currently no `SandboxConfig` option to request specific capabilities for a confined process.
 - `revoke_grants()` only logs a warning on a no-op revoke (moniker matches nothing). Could return a structured result instead of/alongside logging, so a caller can detect this programmatically.
-- `qt_qpa` probe: re-enable once `test_qt_qpa.exe`'s unresolved runtime DLL dependency (`STATUS_DLL_NOT_FOUND`) is fixed. See Known Limitations above.
+- `qt_qpa` probe: re-enable once `test_qt_qpa.exe`'s unresolved runtime DLL dependency (`STATUS_DLL_NOT_FOUND`) is fixed, rebuild it into `wincage/checker/src/` so the wheel ships it again. See Known Limitations above.
 
 ## Security disclaimer
 

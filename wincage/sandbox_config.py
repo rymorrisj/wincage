@@ -4,11 +4,15 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 
+Access = Literal["r", "rw", "x", "rx", "rwx"]
+Mode = Literal["secure", "inherit", "grant"]
+
+
 @dataclass
 class BrokerFile:
     path: str
-    access: Literal["r", "rw", "x", "rx"]
-    mode: Literal["secure", "inherit", "grant"]
+    access: Access
+    mode: Mode
 
 
 @dataclass

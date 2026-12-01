@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wincage"
-version = "0.1.0"
+version = "0.2.0"
 description = "Windows AppContainer + Job Object process sandbox, driven by a separate C++ helper process for crash-fault containment, plus a diagnostic capability-probe package."
 readme = "README.md"
 # process.py uses bare `str | None` union syntax without `from __future__

@@ -79,8 +79,9 @@ static void emit_error(const std::string& stage,
 
 static DWORD access_to_mask(const std::wstring& access) {
     // An unrecognised access string falls through to read-only rather than
-    // failing.
+    // failing; sandbox.py _validate rejects it before launch.
     if (access == L"rw") return 0x0012019F; // FILE_GENERIC_READ | FILE_GENERIC_WRITE
+    if (access == L"rwx") return 0x001201BF; // FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE
     if (access == L"x")  return 0x000000A0; // FILE_TRAVERSE | FILE_READ_ATTRIBUTES
     // "r" alone can't enumerate a directory: FILE_GENERIC_READ carries
     // FILE_LIST_DIRECTORY but not FILE_TRAVERSE, which CreateFile also requires.
@@ -90,7 +91,7 @@ static DWORD access_to_mask(const std::wstring& access) {
 
 struct BrokerFile {
     std::wstring path;
-    std::wstring access; // "r", "rw", "x", or "rx"
+    std::wstring access; // "r", "rw", "x", "rx", or "rwx"
     std::wstring mode;   // "secure", "inherit", or "grant"
 };
 

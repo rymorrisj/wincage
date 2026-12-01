@@ -10,12 +10,12 @@ import threading
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Callable, get_args
 
 # Side-effect import: registers argtypes/restype for the kernel32 functions
 # used below (OpenEventW, WaitForSingleObject, CloseHandle) before they're called.
 from . import win32_types as _win32_types  # noqa: F401
-from .sandbox_config import BrokerFile, SandboxConfig
+from .sandbox_config import Access, BrokerFile, Mode, SandboxConfig
 from .sandbox_error import SandboxError
 from .sandbox_event import (
     SandboxEvent,
@@ -121,6 +121,14 @@ def _validate(config: SandboxConfig) -> None:
         errors.append("cpu_min_rate must not exceed cpu_max_rate")
     if config.memory_limit_mb is not None and config.memory_limit_mb <= 0:
         errors.append("memory_limit_mb must be a positive integer or None")
+    for i, bf in enumerate(config.broker_files):
+        where = f"broker_files[{i}] ({bf.path})"
+        if bf.access not in get_args(Access):
+            errors.append(f"{where}: access {bf.access!r} must be one of {get_args(Access)}")
+        if bf.mode not in get_args(Mode):
+            errors.append(f"{where}: mode {bf.mode!r} must be one of {get_args(Mode)}")
+        elif bf.mode == "inherit" and Path(bf.path).is_dir():
+            errors.append(f"{where}: mode 'inherit' opens one file handle and fails on a directory (0x5), use 'grant' or 'secure'")
 
     if errors:
         raise SandboxError(
