@@ -20,6 +20,7 @@ public:
     HRESULT create();
     HRESULT apply_limits(const JobConfig& cfg);
     HRESULT assign(HANDLE process);
+    void terminate(UINT exit_code);
 
 private:
     HANDLE handle_ = nullptr;

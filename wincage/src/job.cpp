@@ -1,5 +1,9 @@
 #include "job.h"
 
+#ifndef JOB_OBJECT_CPU_RATE_CONTROL_MIN_MAX_RATE
+#error "JOB_OBJECT_CPU_RATE_CONTROL_MIN_MAX_RATE is missing: cpu_min_rate cannot be enforced. Update the mingw-w64 headers."
+#endif
+
 JobObject::~JobObject() {
     // Closing this triggers JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, which kills
     // any process still in the job, e.g. the target if the parent died first.
@@ -38,22 +42,13 @@ HRESULT JobObject::apply_limits(const JobConfig& cfg) {
         }
 
         JOBOBJECT_CPU_RATE_CONTROL_INFORMATION cpu = {};
-#ifdef JOB_OBJECT_CPU_RATE_CONTROL_MIN_MAX_RATE
-        // MIN_MAX_RATE requires Windows 10+ SDK headers; pack MinRate (low word) and
-        // MaxRate (high word) into CpuRate, since MinGW UCRT64 headers expose only that field.
+        // mingw-w64 omits the MinRate/MaxRate union members, so pack them into
+        // CpuRate by hand: MinRate in the low word, MaxRate in the high word.
         cpu.ControlFlags = JOB_OBJECT_CPU_RATE_CONTROL_ENABLE |
                            JOB_OBJECT_CPU_RATE_CONTROL_MIN_MAX_RATE;
         WORD min_w = static_cast<WORD>(cfg.cpu_min_rate * 100);
         WORD max_w = static_cast<WORD>(cfg.cpu_max_rate * 100);
         cpu.CpuRate = (static_cast<DWORD>(max_w) << 16) | static_cast<DWORD>(min_w);
-#else
-        // JOB_OBJECT_CPU_RATE_CONTROL_MIN_MAX_RATE isn't available in this MinGW
-        // installation, so fall back to HARD_CAP; MinRate will not be enforced in this build.
-#pragma message("sandbox: JOB_OBJECT_CPU_RATE_CONTROL_MIN_MAX_RATE unavailable; HARD_CAP fallback active, MinRate scheduling floor will not be enforced")
-        cpu.ControlFlags = JOB_OBJECT_CPU_RATE_CONTROL_ENABLE |
-                           JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
-        cpu.CpuRate = cfg.cpu_max_rate * 100;
-#endif
 
         if (!SetInformationJobObject(handle_,
                 JobObjectCpuRateControlInformation,
@@ -82,6 +77,10 @@ HRESULT JobObject::apply_limits(const JobConfig& cfg) {
     }
 
     return S_OK;
+}
+
+void JobObject::terminate(UINT exit_code) {
+    if (handle_) TerminateJobObject(handle_, exit_code);
 }
 
 HRESULT JobObject::assign(HANDLE process) {

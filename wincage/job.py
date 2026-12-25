@@ -3,7 +3,7 @@ Windows Job Object wrapper for resource limits on the native launch path.
 
 Each launch gets its own named Job Object so unrelated processes cannot
 interfere with each other's limits. Limits (memory cap, CPU cap,
-kill-on-close) are supplied by the caller as already-resolved values
+kill-on-close) are supplied by the caller as already-resolved values.
 """
 
 import ctypes
@@ -17,6 +17,12 @@ from .win32_types import (
     _JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
     _JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
     _JOB_OBJECT_CPU_RATE_CONTROL_MIN_MAX_RATE,
+    _JobObjectBasicAccountingInformation,
+    _JobObjectCpuRateControlInformation,
+    _JobObjectExtendedLimitInformation,
+    _MAX_MEMORY_LIMIT_MB,
+    _PROCESS_SET_QUOTA,
+    _PROCESS_TERMINATE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOBOBJECT_CPU_RATE_CONTROL_INFORMATION,
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
@@ -83,8 +89,8 @@ class WindowsJobObject:
                 f"Failed to create Job Object '{self.name}'. Error code: {error_code}"
             )
 
-        # CreateJobObjectW returns the EXISTING job object on a name collision
-        # instead of failing, letting two unrelated launches share one kernel object and have either's teardown kill the other.
+        # On a name collision CreateJobObjectW returns the existing job, so one
+        # launch's teardown would kill the other's processes.
         _ERROR_ALREADY_EXISTS = 183
         error_code = ctypes.windll.kernel32.GetLastError()
         if error_code == _ERROR_ALREADY_EXISTS:
@@ -99,6 +105,8 @@ class WindowsJobObject:
         """Set the per-process memory cap and enable kill-on-close."""
         if not self.job_handle:
             raise RuntimeError("Job object not created. Call create() first.")
+        if not 0 < limit_mb <= _MAX_MEMORY_LIMIT_MB:
+            raise ValueError(f"limit_mb must be 1 to {_MAX_MEMORY_LIMIT_MB}, got {limit_mb}")
 
         limit_info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
         limit_info.BasicLimitInformation.LimitFlags = (
@@ -108,7 +116,7 @@ class WindowsJobObject:
 
         result = ctypes.windll.kernel32.SetInformationJobObject(
             self.job_handle,
-            ctypes.wintypes.DWORD(9),
+            _JobObjectExtendedLimitInformation,
             ctypes.byref(limit_info),
             ctypes.sizeof(limit_info)
         )
@@ -129,7 +137,7 @@ class WindowsJobObject:
 
         result = ctypes.windll.kernel32.SetInformationJobObject(
             self.job_handle,
-            ctypes.wintypes.DWORD(9),
+            _JobObjectExtendedLimitInformation,
             ctypes.byref(limit_info),
             ctypes.sizeof(limit_info)
         )
@@ -170,7 +178,7 @@ class WindowsJobObject:
 
             result = ctypes.windll.kernel32.SetInformationJobObject(
                 self.job_handle,
-                ctypes.wintypes.DWORD(15),
+                _JobObjectCpuRateControlInformation,
                 ctypes.byref(cpu_rate_info),
                 ctypes.sizeof(cpu_rate_info)
             )
@@ -192,7 +200,7 @@ class WindowsJobObject:
 
             result = ctypes.windll.kernel32.SetInformationJobObject(
                 self.job_handle,
-                ctypes.wintypes.DWORD(15),
+                _JobObjectCpuRateControlInformation,
                 ctypes.byref(cpu_rate_info),
                 ctypes.sizeof(cpu_rate_info)
             )
@@ -216,7 +224,7 @@ class WindowsJobObject:
 
             result = ctypes.windll.kernel32.SetInformationJobObject(
                 self.job_handle,
-                ctypes.wintypes.DWORD(15),
+                _JobObjectCpuRateControlInformation,
                 ctypes.byref(cpu_rate_info),
                 ctypes.sizeof(cpu_rate_info)
             )
@@ -242,7 +250,7 @@ class WindowsJobObject:
             proc_handle = process.handle
         else:
             proc_handle = ctypes.windll.kernel32.OpenProcess(
-                0x0201,
+                _PROCESS_SET_QUOTA | _PROCESS_TERMINATE,
                 False,
                 process.pid
             )
@@ -292,7 +300,7 @@ class WindowsJobObject:
                 ctypes.windll.kernel32.CloseHandle(proc_handle)
 
     def teardown(self) -> None:
-        """Terminate all processes in the job object and release all associated resources."""
+        """Terminate every process in the job and close its handle."""
         termination_errors = []
 
         if self.job_handle:
@@ -351,7 +359,7 @@ class WindowsJobObject:
             accounting_info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION()
             result = ctypes.windll.kernel32.QueryInformationJobObject(
                 self.job_handle,
-                ctypes.wintypes.DWORD(1),
+                _JobObjectBasicAccountingInformation,
                 ctypes.byref(accounting_info),
                 ctypes.sizeof(accounting_info),
                 None

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
-import asyncio
 import ctypes
 import ctypes.wintypes as _wt
+import logging
+import subprocess
 import sys
+import threading
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -15,15 +17,15 @@ from ..sandbox import (
     SandboxStage,
     launch,
     reset_container,
+    revoke_grants,
 )
 from ..sandbox_config import BrokerFile
 from .results import CheckResult, CheckStatus
 
+logger = logging.getLogger(__name__)
+
 _SRC = Path(__file__).parent / "src"
 
-# Mirrors ../scripts/Test-AppContainerStatus.ps1's Get-ProcessAppContainerSidString,
-# but skips SID derivation and its own OpenProcess call since handle.container_sid
-# and handle.process_handle already provide both.
 _TOKEN_QUERY = 0x0008
 _TOKEN_APP_CONTAINER_SID = 31
 
@@ -41,15 +43,11 @@ _kernel32 = ctypes.windll.kernel32
 
 
 def _verify_confinement(handle: SandboxHandle) -> str | None:
-    """Confirm the probe process's token AppContainer SID matches handle.container_sid.
-
-    Returns None once confirmed, otherwise a short description of what
-    could not be confirmed and why.
-    """
+    """Return None if the target's token carries handle.container_sid, else why not."""
     token = _wt.HANDLE()
     with handle._process_handle_lock:
         if handle.process_handle is None:
-            return "no process handle reported by the host"
+            return "no process handle available: the process already exited, or the host reported none"
         if not _advapi32.OpenProcessToken(handle.process_handle, _TOKEN_QUERY, ctypes.byref(token)):
             return f"OpenProcessToken failed (error {_kernel32.GetLastError()})"
 
@@ -85,22 +83,20 @@ def _verify_confinement(handle: SandboxHandle) -> str | None:
         if actual_sid != handle.container_sid:
             return f"confined under a different SID ({actual_sid}, expected {handle.container_sid})"
         return None
+    except Exception as exc:
+        return f"token query raised {exc!r}"
     finally:
         _kernel32.CloseHandle(token)
 
 
-# Default AppContainer moniker prefix for probe profiles; override via
-# moniker_prefix on run_checks()/run_gpu_checks()/run_baseline_checks() to
-# namespace them under your own app.
 DEFAULT_MONIKER_PREFIX: str = "SandboxChecker"
 
-# Seconds _async_run_one waits for a launched probe to exit before
-# terminating it and reporting a timeout failure.
 _PROBE_WAIT_TIMEOUT_SECONDS = 30.0
 
-# Probe names disabled here on purpose (build_tests.sh no longer builds their
-# exe either), mapped to the SKIP message reported instead of attempting a
-# launch. See README.md's Known Limitations section and Backlog.
+# A killed host should exit at once; this only stops a stuck one hanging the caller.
+_KILL_WAIT_TIMEOUT_SECONDS = 5.0
+
+# Check name to SKIP message. build_tests.sh does not build these either.
 _DISABLED_CHECKS: dict[str, str] = {
     "qt_qpa": (
         "disabled: test_qt_qpa.exe has an unresolved runtime DLL dependency "
@@ -109,8 +105,28 @@ _DISABLED_CHECKS: dict[str, str] = {
     ),
 }
 
-# (name, exe_name, pass_message); which programs a failure affects is
-# supplied by the caller via run_gpu_checks(affects=...), not stored here.
+# Must match the exit codes in src/test_*.cpp. They start at 10 because
+# sandbox_host.exe itself exits with 1 or 2 on its own failures.
+_PROBE_EXIT_MESSAGES: dict[str, dict[int, str]] = {
+    "sdl2_d3d11": {
+        10: "SDL_Init failed for video and audio",
+        11: "SDL_CreateWindow failed",
+        12: "SDL_OpenAudioDevice failed, no usable audio output",
+        13: "D3D11CreateDevice failed for a hardware device",
+        14: "D3D11 only offered a software (WARP) adapter",
+    },
+    "sdl2_opengl": {
+        10: "SDL_Init failed for video",
+        11: "SDL_CreateWindow failed for an OpenGL window",
+        12: "an OpenGL 4.5 core context could not be created",
+    },
+    "qt_qpa": {
+        10: "the Qt QPA platform plugin did not load",
+    },
+}
+_STATUS_DLL_NOT_FOUND = 0xC0000135
+
+# (name, exe_name, pass_message)
 _CHECKS: list[tuple[str, str, str]] = [
     (
         "sdl2_d3d11",
@@ -130,94 +146,60 @@ _CHECKS: list[tuple[str, str, str]] = [
 ]
 
 
-async def _async_run_one(
-    name: str,
-    config: SandboxConfig,
-    pass_message: str,
-    affects: list[str],
-) -> CheckResult:
+def _stop_host(handle: SandboxHandle) -> None:
+    """Kill the host if it is still running, which closes its job and kills the target."""
+    if handle._proc.poll() is not None:
+        return
+    handle._proc.kill()
     try:
-        handle = launch(config)
-    except SandboxError as exc:
-        return CheckResult(
-            name=name,
-            status=CheckStatus.FAIL,
-            message=str(exc),
-            affects=affects,
-        )
+        handle._proc.wait(timeout=_KILL_WAIT_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        logger.warning("sandbox host for '%s' did not exit after being killed", handle.moniker)
+
+
+def _clean_up_container(moniker: str, broker_files: list[BrokerFile]) -> None:
+    """Revoke grants, then delete the profile. Never raises; one failing does not skip the other."""
+    if broker_files:
+        try:
+            revoke_grants(moniker, broker_files)
+        except Exception as exc:
+            logger.warning("could not revoke grants for '%s': %s", moniker, exc)
+    try:
+        reset_container(moniker)
     except Exception as exc:
-        return CheckResult(
-            name=name,
-            status=CheckStatus.FAIL,
-            message=f"unexpected error launching check: {exc}",
-            affects=affects,
-        )
+        logger.warning("could not delete the AppContainer profile '%s': %s", moniker, exc)
 
+
+def _describe_probe_exit(name: str, exit_code: int) -> str:
+    if exit_code == _STATUS_DLL_NOT_FOUND:
+        return "a DLL the probe depends on was not found"
+    return _PROBE_EXIT_MESSAGES.get(name, {}).get(exit_code, "unrecognised exit code")
+
+
+def _launch_probe(name: str, config: SandboxConfig, pass_message: str) -> tuple[CheckStatus, str]:
+    handle = launch(config)
     try:
-        # Works even if the process has already exited: the AppContainer token is
-        # assigned at process creation, before the target runs any of its own code.
         confinement_error = _verify_confinement(handle)
-
         try:
-            exit_code = await asyncio.wait_for(
-                asyncio.to_thread(handle._proc.wait),
-                timeout=_PROBE_WAIT_TIMEOUT_SECONDS,
+            exit_code = handle._proc.wait(timeout=_PROBE_WAIT_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            return (
+                CheckStatus.FAIL,
+                f"timeout: probe did not exit within {_PROBE_WAIT_TIMEOUT_SECONDS:.0f}s and was killed",
             )
-        except asyncio.TimeoutError:
-            handle._proc.terminate()
-            await asyncio.to_thread(handle._proc.wait)
-            return CheckResult(
-                name=name,
-                status=CheckStatus.FAIL,
-                message=(
-                    f"probe did not exit within "
-                    f"{_PROBE_WAIT_TIMEOUT_SECONDS:.0f}s, terminated"
-                ),
-                affects=affects,
-            )
-
-        # sandbox_host.exe writes a final "exited" JSON line after launch()
-        # already consumed the started-line; drain it so it's not left unread.
-        stdout_text = b""
-        if handle._proc.stdout is not None:
-            stdout_text = await asyncio.to_thread(handle._proc.stdout.read)
     finally:
-        # Each probe provisions a real, persistent AppContainer profile;
-        # without this, repeated check runs leave every prior profile behind.
-        try:
-            reset_container(config.moniker, config.broker_files)
-        except SandboxError:
-            pass
+        _stop_host(handle)
 
+    outcome = f"exit code {exit_code:#x}: {_describe_probe_exit(name, exit_code)}"
     if confinement_error is not None:
-        return CheckResult(
-            name=name,
-            status=CheckStatus.FAIL,
-            message=(
-                f"could not confirm AppContainer confinement: {confinement_error} "
-                f"(test exited with code {exit_code})"
-            ),
-            affects=affects,
+        detail = "probe passed" if exit_code == 0 else outcome
+        return (
+            CheckStatus.FAIL,
+            f"could not confirm AppContainer confinement: {confinement_error} ({detail})",
         )
-
     if exit_code == 0:
-        return CheckResult(
-            name=name,
-            status=CheckStatus.PASS,
-            message=pass_message,
-            affects=affects,
-        )
-
-    detail = stdout_text.decode(errors="replace").strip() or "no output"
-    return CheckResult(
-        name=name,
-        status=CheckStatus.FAIL,
-        message=(
-            f"confinement confirmed, but the probe itself failed "
-            f"(exit code {exit_code}): {detail}"
-        ),
-        affects=affects,
-    )
+        return CheckStatus.PASS, pass_message
+    return CheckStatus.FAIL, f"confinement confirmed, but the probe failed ({outcome})"
 
 
 def _run_one(
@@ -236,7 +218,6 @@ def _run_one(
             affects=affects,
         )
 
-    # 1:1 naming per build_tests.sh: test_foo.cpp builds test_foo.exe.
     src = exe.with_suffix(".cpp")
     if src.exists() and src.stat().st_mtime > exe.stat().st_mtime:
         return CheckResult(
@@ -256,21 +237,31 @@ def _run_one(
         ],
         cpu_max_rate=50,
         cpu_min_rate=5,
-        # Each run provisions a real AppContainer profile and grants it a DACL
-        # ACE on _SRC; without this the ACE is left behind on every run.
-        should_revert_grants=True,
     )
 
-    return asyncio.run(_async_run_one(name, config, pass_message, affects))
+    # should_revert_grants stays off: the watcher thread's revoke would race the
+    # one below. launch() is inside the try because it can fail after granting.
+    try:
+        status, message = _launch_probe(name, config, pass_message)
+    except SandboxError as exc:
+        status, message = CheckStatus.FAIL, str(exc)
+    except Exception as exc:
+        status, message = CheckStatus.FAIL, f"unexpected error running check: {exc!r}"
+    finally:
+        _clean_up_container(config.moniker, config.broker_files)
+
+    return CheckResult(name=name, status=status, message=message, affects=affects)
 
 
 def run_gpu_checks(
     moniker_prefix: str = DEFAULT_MONIKER_PREFIX,
     affects: Mapping[str, list[str]] | None = None,
 ) -> list[CheckResult]:
-    """Run every GPU/UI capability probe and return one CheckResult per probe, never raising for a per-probe failure.
+    """Run every GPU/UI capability probe and return one CheckResult per probe.
 
-    Raises SandboxError if called from a running event loop, since each probe launch needs its own asyncio.run().
+    Never raises for a probe failure. Blocks until every probe finishes, so from
+    async code call it through asyncio.to_thread(). The D3D11 probe briefly
+    shows a window.
 
     Args:
         moniker_prefix: namespaces the persistent per-user AppContainer
@@ -278,22 +269,6 @@ def run_gpu_checks(
         affects: caller's impacted-components list per check name, copied
             onto the matching CheckResult; names absent get an empty list.
     """
-    # asyncio.run() raises a raw RuntimeError if a loop is already running on
-    # this thread; detect that up front and fail with a clear SandboxError instead.
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        pass
-    else:
-        raise SandboxError(
-            message="run_gpu_checks() cannot be called from within a running event loop",
-            stage=SandboxStage.CONFIG_VALIDATION,
-            suggestions=[
-                "Call run_gpu_checks() from synchronous code with no event loop "
-                "running, or run it in a separate thread",
-            ],
-        )
-
     affects_map: Mapping[str, list[str]] = affects or {}
 
     results: list[CheckResult] = []
@@ -324,8 +299,7 @@ def run_gpu_checks(
 
 _POWERSHELL = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
 
-# Seconds _async_run_baseline_launch waits for the trivial baseline process to
-# reach CLEANED_UP. Deliberately short, it should resolve in well under a second on a healthy host.
+# Short because the baseline process exits immediately on a healthy host.
 _BASELINE_WAIT_TIMEOUT_SECONDS = 5.0
 
 # AppContainer requires Windows 8 (6.2); below that it does not exist at all.
@@ -335,14 +309,6 @@ _OS_VERSION_MIN_CONFIRMED = (10, 0)
 
 
 def _check_os_version() -> CheckResult:
-    """Check the OS version floor via sys.getwindowsversion().
-
-    Windows 10+ is a confirmed PASS. Windows 8/8.1 is below what wincage is
-    tested against, but AppContainer and Job Objects are believed to exist
-    there too, so it is reported as UNCONFIRMED (this check itself passed;
-    the host just isn't one this project has verified on) rather than FAIL.
-    Below Windows 8, AppContainer did not exist yet, so it is a hard FAIL.
-    """
     win_version = sys.getwindowsversion()
     version = (win_version.major, win_version.minor)
     detail = f"Windows {win_version.major}.{win_version.minor} build {win_version.build}"
@@ -374,19 +340,10 @@ def _check_os_version() -> CheckResult:
     )
 
 
-async def _async_run_baseline_launch(moniker_prefix: str) -> list[CheckResult]:
-    """One trivial launch, shared across three baseline CheckResults.
-
-    job_config (cpu_max_rate/memory_limit_mb) is always part of every
-    launch() handshake payload (see sandbox.py's _build_stdin_payload), so a
-    single trivial launch already exercises AppContainer provisioning, Job
-    Object assignment, and clean launch/terminate together. One launch is
-    enough to report on all three, instead of three separate
-    provision/teardown cycles.
-    """
-    moniker = f"{moniker_prefix}.baseline"
+def _run_baseline_launch(moniker_prefix: str) -> list[CheckResult]:
+    """Report confinement, launch/terminate and job limits from one trivial launch."""
     config = SandboxConfig(
-        moniker=moniker,
+        moniker=f"{moniker_prefix}.baseline",
         exe_path=_POWERSHELL,
         args=["-NoProfile", "-Command", "exit 0"],
         cpu_max_rate=80,
@@ -395,13 +352,11 @@ async def _async_run_baseline_launch(moniker_prefix: str) -> list[CheckResult]:
     )
 
     try:
-        handle = launch(config)
-    except SandboxError as exc:
-        # Only a job_assign error confirms the job limits themselves
-        # failed. Any other stage means job assignment was never reached, so job_limits 
-        # is inconclusive, not FAIL.
-        job_failed = exc.stage == SandboxStage.JOB_ASSIGN
-        message = str(exc)
+        confinement_error, cleaned_up = _launch_baseline(config)
+    except Exception as exc:
+        # Any stage other than JOB_ASSIGN leaves the job limits untested.
+        job_failed = isinstance(exc, SandboxError) and exc.stage == SandboxStage.JOB_ASSIGN
+        message = str(exc) if isinstance(exc, SandboxError) else f"unexpected error: {exc!r}"
         return [
             CheckResult(name="appcontainer_confinement", status=CheckStatus.FAIL, message=message, affects=[]),
             CheckResult(name="launch_terminate", status=CheckStatus.FAIL, message=message, affects=[]),
@@ -409,101 +364,64 @@ async def _async_run_baseline_launch(moniker_prefix: str) -> list[CheckResult]:
                 name="job_limits",
                 status=CheckStatus.FAIL if job_failed else CheckStatus.SKIP,
                 message=message if job_failed
-                else f"launch failed before job limits could be evaluated: {message}",
+                else f"job limits could not be evaluated: {message}",
                 affects=[],
             ),
         ]
-    except Exception as exc:
-        message = f"unexpected error launching baseline check: {exc}"
-        return [
-            CheckResult(name="appcontainer_confinement", status=CheckStatus.FAIL, message=message, affects=[]),
-            CheckResult(name="launch_terminate", status=CheckStatus.FAIL, message=message, affects=[]),
-            CheckResult(name="job_limits", status=CheckStatus.FAIL, message=message, affects=[]),
-        ]
-
-    # A successful launch() means the host reported no job_assign error
-    # while applying cpu_max_rate/memory_limit_mb; structural check only, not
-    # a measurement of actual throttling (see test_job_limits.py for that).
-    job_result = CheckResult(
-        name="job_limits",
-        status=CheckStatus.PASS,
-        message="cpu_max_rate/memory_limit_mb applied and the process launched under the job without error",
-        affects=[],
-    )
-
-    confinement_error = _verify_confinement(handle)
-    confinement_result = CheckResult(
-        name="appcontainer_confinement",
-        status=CheckStatus.PASS if confinement_error is None else CheckStatus.FAIL,
-        message="AppContainer confinement confirmed via process token" if confinement_error is None
-        else f"could not confirm AppContainer confinement: {confinement_error}",
-        affects=[],
-    )
-
-    done = asyncio.Event()
-    loop = asyncio.get_running_loop()
-
-    def on_cleaned_up(payload):
-        loop.call_soon_threadsafe(done.set)
-
-    handle.on(SandboxEvent.CLEANED_UP, on_cleaned_up)
-
-    try:
-        await asyncio.wait_for(done.wait(), timeout=_BASELINE_WAIT_TIMEOUT_SECONDS)
-        launch_result = CheckResult(
-            name="launch_terminate",
-            status=CheckStatus.PASS,
-            message="launched and cleanly terminated a trivial CPU-only process",
-            affects=[],
-        )
-    except asyncio.TimeoutError:
-        await handle.terminate()
-        launch_result = CheckResult(
-            name="launch_terminate",
-            status=CheckStatus.FAIL,
-            message=f"process did not reach CLEANED_UP within {_BASELINE_WAIT_TIMEOUT_SECONDS:.0f}s",
-            affects=[],
-        )
     finally:
-        # No broker_files were granted for this launch, so there is nothing
-        # for reset_container to revoke it only resets the profile itself.
-        try:
-            reset_container(moniker)
-        except SandboxError:
-            pass
+        _clean_up_container(config.moniker, config.broker_files)
 
-    return [confinement_result, launch_result, job_result]
+    return [
+        CheckResult(
+            name="appcontainer_confinement",
+            status=CheckStatus.PASS if confinement_error is None else CheckStatus.FAIL,
+            message="AppContainer confinement confirmed via process token" if confinement_error is None
+            else f"could not confirm AppContainer confinement: {confinement_error}",
+            affects=[],
+        ),
+        CheckResult(
+            name="launch_terminate",
+            status=CheckStatus.PASS if cleaned_up else CheckStatus.FAIL,
+            message="launched and cleanly terminated a trivial CPU-only process" if cleaned_up
+            else f"timeout: process did not reach CLEANED_UP within {_BASELINE_WAIT_TIMEOUT_SECONDS:.0f}s and was killed",
+            affects=[],
+        ),
+        # The host aborts the launch if a limit cannot be set, so launching at all
+        # proves they were accepted. Throttling itself is not measured.
+        CheckResult(
+            name="job_limits",
+            status=CheckStatus.PASS,
+            message="cpu_max_rate/memory_limit_mb applied and the process launched under the job without error",
+            affects=[],
+        ),
+    ]
+
+
+def _launch_baseline(config: SandboxConfig) -> tuple[str | None, bool]:
+    """Return (confinement error or None, whether CLEANED_UP fired in time)."""
+    handle = launch(config)
+    try:
+        confinement_error = _verify_confinement(handle)
+        done = threading.Event()
+        handle.on(SandboxEvent.CLEANED_UP, lambda _payload: done.set())
+        # CLEANED_UP is not replayed to listeners registered after it fired.
+        cleaned_up = handle._cleaned_up or done.wait(_BASELINE_WAIT_TIMEOUT_SECONDS)
+        return confinement_error, cleaned_up
+    finally:
+        _stop_host(handle)
 
 
 def run_baseline_checks(moniker_prefix: str = DEFAULT_MONIKER_PREFIX) -> list[CheckResult]:
-    """Run every baseline confinement check and return one CheckResult per check, never raising for a per-check failure.
+    """Check the OS version, AppContainer, Job Object limits and launch/terminate.
 
-    Confirms the OS version floor plus core wincage confinement primitives (AppContainer, Job Object
-    limits, launch/terminate) work on this host.
-
-    Raises SandboxError if called from a running event loop, matching run_gpu_checks().
+    Never raises for a check failure. Blocks until done, so from async code call
+    it through asyncio.to_thread().
 
     Args:
         moniker_prefix: namespaces the persistent per-user AppContainer
             profile this provisions, as f"{moniker_prefix}.baseline".
     """
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        pass
-    else:
-        raise SandboxError(
-            message="run_baseline_checks() cannot be called from within a running event loop",
-            stage=SandboxStage.CONFIG_VALIDATION,
-            suggestions=[
-                "Call run_baseline_checks() from synchronous code with no event loop "
-                "running, or run it in a separate thread",
-            ],
-        )
-
-    results = [_check_os_version()]
-    results.extend(asyncio.run(_async_run_baseline_launch(moniker_prefix)))
-    return results
+    return [_check_os_version(), *_run_baseline_launch(moniker_prefix)]
 
 
 def run_checks(
@@ -511,25 +429,18 @@ def run_checks(
     affects: Mapping[str, list[str]] | None = None,
     include_gpu_checks: bool = False,
 ) -> list[CheckResult]:
-    """Run baseline checks, then GPU/UI checks if requested and the baseline didn't hard-fail.
+    """Run the baseline checks, then the GPU/UI checks if requested.
 
-    run_baseline_checks() always runs first. 
-    run_gpu_checks() then runs only if include_gpu_checks is True
-    and no baseline result is a FAIL (a baseline SKIP or UNCONFIRMED, e.g.
-    an OS version this project hasn't verified on, does not block GPU/UI
-    checks from running).
-
-    Raises SandboxError if called from a running event loop (propagated from
-    run_baseline_checks()/run_gpu_checks()).
+    A baseline FAIL skips the GPU/UI checks; SKIP and UNCONFIRMED do not. Never
+    raises for a check failure. Blocks until done, so from async code call it
+    through asyncio.to_thread().
 
     Args:
         moniker_prefix: namespaces the persistent per-user AppContainer
             profiles this provisions, shared across baseline and GPU checks.
         affects: caller's impacted-components list per GPU check name; see
             run_gpu_checks(). Not used by baseline checks.
-        include_gpu_checks: if True, also run run_gpu_checks() after a
-            passing baseline. Defaults to False: GPU/UI checks are optional
-            and as-needed, only baseline is mandatory/always-on.
+        include_gpu_checks: also run run_gpu_checks().
     """
     baseline_results = run_baseline_checks(moniker_prefix)
 

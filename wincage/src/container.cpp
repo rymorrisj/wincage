@@ -7,8 +7,7 @@
 
 namespace {
 
-// True if acl already carries an ACCESS_ALLOWED ACE for sid granting at least
-// access_mask with both OBJECT_INHERIT_ACE and CONTAINER_INHERIT_ACE set.
+// Requires both inherit flags: an ACE without them covers only the root node.
 bool has_full_inheritable_ace(PACL acl, PSID sid, DWORD access_mask) {
     if (!acl || !sid) return false;
 
@@ -45,8 +44,7 @@ constexpr DWORD kDesktopAccessMask =
 constexpr DWORD kWindowStationAccessMask =
     WINSTA_ENUMDESKTOPS | WINSTA_READATTRIBUTES | WINSTA_ACCESSGLOBALATOMS;
 
-// An ADS on path itself, so no separate storage location is needed and it
-// won't appear in a normal directory listing.
+// An NTFS alternate data stream, so it never shows in a directory listing.
 const wchar_t* kGrantMarkerSuffix = L":wincage.pending";
 
 bool grant_marker_present(const std::wstring& path) {
@@ -83,9 +81,9 @@ DWORD apply_ace_to_node(const std::wstring& path, EXPLICIT_ACCESS_W& ea) {
     return err;
 }
 
-// TreeSetNamedSecurityInfoW can't be told to stop at a junction or symlink,
-// so it would propagate this ACE across it
-DWORD grant_tree_skip_reparse_points(const std::wstring& path, EXPLICIT_ACCESS_W& ea) {
+// Hand-written because TreeSetNamedSecurityInfoW cannot stop at a junction or
+// symlink and would carry the change across it.
+DWORD apply_ace_tree_skip_reparse_points(const std::wstring& path, EXPLICIT_ACCESS_W& ea) {
     DWORD err = apply_ace_to_node(path, ea);
     if (err != ERROR_SUCCESS) return err;
 
@@ -101,13 +99,12 @@ DWORD grant_tree_skip_reparse_points(const std::wstring& path, EXPLICIT_ACCESS_W
         const wchar_t* name = find_data.cFileName;
         if (wcscmp(name, L".") == 0 || wcscmp(name, L"..") == 0) continue;
 
-        // A junction/symlink here can point anywhere on disk, so crossing
-        // it would extend this grant beyond what the caller asked to broker.
+        // A reparse point can lead anywhere on disk, outside what was brokered.
         if (find_data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
 
         std::wstring child_path = path + L"\\" + name;
         err = (find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
-            ? grant_tree_skip_reparse_points(child_path, ea)
+            ? apply_ace_tree_skip_reparse_points(child_path, ea)
             : apply_ace_to_node(child_path, ea);
     } while (err == ERROR_SUCCESS && FindNextFileW(find_handle, &find_data));
 
@@ -129,8 +126,7 @@ AppContainer::~AppContainer() {
         FreeSid(sid_);
         sid_ = nullptr;
     }
-    // Intentionally never calls DeleteAppContainerProfile. Profile is stable
-    // across launches for the same moniker.
+    // The profile is kept: it is reused by later launches of the same moniker.
 }
 
 ContainerResult AppContainer::provision() {
@@ -274,12 +270,8 @@ HRESULT AppContainer::grant_directory(const std::wstring& path, DWORD access_mas
     );
     if (err != ERROR_SUCCESS) return HRESULT_FROM_WIN32(err);
 
-    // A prior launch may have already granted this exact ACE (same SID, mask,
-    // inheritance flags) to the whole tree; skip the expensive walk once the
-    // root node shows it already took.
-    //
-    // A marker from a prior interrupted walk means the root's ACE alone
-    // doesn't prove the full tree is granted, so skip the fast path then.
+    // The root's ACE proves the whole tree is granted, unless a marker shows an
+    // earlier walk was interrupted.
     bool already_granted = !grant_marker_present(path)
         && has_full_inheritable_ace(existing_acl, sid_, access_mask);
     if (sd) LocalFree(sd);
@@ -293,10 +285,9 @@ HRESULT AppContainer::grant_directory(const std::wstring& path, DWORD access_mas
     ea.Trustee.TrusteeType  = TRUSTEE_IS_WELL_KNOWN_GROUP;
     ea.Trustee.ptstrName    = reinterpret_cast<LPWSTR>(sid_);
 
-    // Written before the walk starts and cleared only on success, so a
-    // crash mid-walk leaves it behind for the check above to catch.
+    // Cleared only on success, so a crash mid-walk leaves it for the check above.
     write_grant_marker(path);
-    err = grant_tree_skip_reparse_points(path, ea);
+    err = apply_ace_tree_skip_reparse_points(path, ea);
     if (err == ERROR_SUCCESS) clear_grant_marker(path);
 
     return HRESULT_FROM_WIN32(err);
@@ -312,8 +303,6 @@ HRESULT AppContainer::derive_sid() {
 
 namespace {
 
-// True if acl carries any ACCESS_ALLOWED ACE for sid, regardless of mask or
-// inheritance flags.
 bool has_ace_for_sid(PACL acl, PSID sid) {
     if (!acl || !sid) return false;
 
@@ -361,8 +350,7 @@ HRESULT AppContainer::revoke_existing_file(const std::wstring& path, bool& had_a
     had_ace = has_ace_for_sid(existing_acl, sid_);
 
     EXPLICIT_ACCESS_W ea = {};
-    // grfAccessPermissions is left zero: SetEntriesInAclW ignores it when
-    // grfAccessMode is REVOKE_ACCESS, it removes every ACE for the trustee.
+    // REVOKE_ACCESS ignores grfAccessPermissions and removes every ACE for the SID.
     ea.grfAccessMode        = REVOKE_ACCESS;
     ea.grfInheritance       = NO_INHERITANCE;
     ea.Trustee.TrusteeForm  = TRUSTEE_IS_SID;
@@ -406,9 +394,7 @@ HRESULT AppContainer::revoke_directory(const std::wstring& path, bool& had_ace) 
     }
     if (err != ERROR_SUCCESS) return HRESULT_FROM_WIN32(err);
 
-    // A marker left behind by an interrupted walk, grant's or revoke's, means
-    // the root's current ACE state doesn't prove the whole tree matches it,
-    // so the fast path below must not trust it.
+    // As in grant_directory(): after an interrupted walk the root proves nothing.
     bool marker_present = grant_marker_present(path);
     had_ace = has_ace_for_sid(existing_acl, sid_);
     bool already_revoked = !marker_present && !had_ace;
@@ -422,10 +408,8 @@ HRESULT AppContainer::revoke_directory(const std::wstring& path, bool& had_ace) 
     ea.Trustee.TrusteeType  = TRUSTEE_IS_WELL_KNOWN_GROUP;
     ea.Trustee.ptstrName    = reinterpret_cast<LPWSTR>(sid_);
 
-    // grant_tree_skip_reparse_points is generic over the ACE it applies;
-    // REVOKE_ACCESS above is what makes this a revoke, not a grant.
     write_grant_marker(path);
-    err = grant_tree_skip_reparse_points(path, ea);
+    err = apply_ace_tree_skip_reparse_points(path, ea);
     if (err == ERROR_SUCCESS) clear_grant_marker(path);
 
     return HRESULT_FROM_WIN32(err);

@@ -50,7 +50,7 @@ template<> inline unsigned long      JVal::get<unsigned long>()         const {
 }
 template<> inline unsigned long long JVal::get<unsigned long long>()    const {
     if (tag != T::Num)  throw std::runtime_error("expected number");
-    if (std::isnan(num) || num < 0 || num > 18446744073709551615.0 /* ULLONG_MAX, nearest double */)
+    if (std::isnan(num) || num < 0 || num >= 18446744073709551616.0 /* 2^64 */)
         throw std::runtime_error("number out of range for unsigned long long");
     return static_cast<unsigned long long>(num);
 }

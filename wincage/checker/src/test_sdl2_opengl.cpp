@@ -1,6 +1,7 @@
 #define SDL_MAIN_HANDLED
 // Tests OpenGL 4.5 core context creation via WGL inside an AppContainer.
-// Exits 0 on PASS, 1 on FAIL. Prints one status line to stdout.
+// checker.py maps these exit codes to messages; keep _PROBE_EXIT_MESSAGES in step.
+// The printed line is only for running the probe by hand.
 #include <SDL.h>
 #include <iostream>
 
@@ -9,7 +10,7 @@ int main() {
 
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
         std::cout << "FAIL: SDL_Init: " << SDL_GetError() << "\n";
-        return 1;
+        return 10;
     }
 
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
@@ -25,7 +26,7 @@ int main() {
     if (!win) {
         std::cout << "FAIL: SDL_CreateWindow (OPENGL): " << SDL_GetError() << "\n";
         SDL_Quit();
-        return 1;
+        return 11;
     }
 
     SDL_GLContext ctx = SDL_GL_CreateContext(win);
@@ -33,7 +34,7 @@ int main() {
         std::cout << "FAIL: SDL_GL_CreateContext (OpenGL 4.5 core): " << SDL_GetError() << "\n";
         SDL_DestroyWindow(win);
         SDL_Quit();
-        return 1;
+        return 12;
     }
 
     SDL_GL_DeleteContext(ctx);

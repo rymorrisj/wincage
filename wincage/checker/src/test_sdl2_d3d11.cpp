@@ -1,6 +1,7 @@
 #define SDL_MAIN_HANDLED
 // Tests SDL2 video init, WASAPI audio, and D3D11 hardware device inside an AppContainer.
-// Exits 0 on PASS, 1 on FAIL. Prints one status line to stdout.
+// checker.py maps these exit codes to messages; keep _PROBE_EXIT_MESSAGES in step.
+// The printed line is only for running the probe by hand.
 #include <SDL.h>
 #include <d3d11.h>
 #include <dxgi.h>
@@ -12,7 +13,7 @@ int main() {
 
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) != 0) {
         std::cout << "FAIL: SDL_Init: " << SDL_GetError() << "\n";
-        return 1;
+        return 10;
     }
 
     SDL_Window* win = SDL_CreateWindow(
@@ -24,7 +25,7 @@ int main() {
     if (!win) {
         std::cout << "FAIL: SDL_CreateWindow: " << SDL_GetError() << "\n";
         SDL_Quit();
-        return 1;
+        return 11;
     }
 
     // WASAPI shared-mode audio
@@ -38,7 +39,7 @@ int main() {
         std::cout << "FAIL: SDL_OpenAudioDevice (WASAPI): " << SDL_GetError() << "\n";
         SDL_DestroyWindow(win);
         SDL_Quit();
-        return 1;
+        return 12;
     }
     SDL_CloseAudioDevice(audio);
 
@@ -60,10 +61,10 @@ int main() {
         std::cout << "FAIL: D3D11CreateDevice hr=" << buf << "\n";
         SDL_DestroyWindow(win);
         SDL_Quit();
-        return 1;
+        return 13;
     }
 
-    // Confirm the adapter is not the software (WARP) fallback
+    // If any query below fails, is_software stays false and the probe passes.
     IDXGIDevice*   dxgi_dev = nullptr;
     IDXGIAdapter*  adapter  = nullptr;
     IDXGIAdapter1* adapter1 = nullptr;
@@ -89,7 +90,7 @@ int main() {
 
     if (is_software) {
         std::cout << "FAIL: D3D11 adapter is software/WARP, GPU not accessible\n";
-        return 1;
+        return 14;
     }
 
     std::cout << "PASS: SDL2 init, WASAPI audio, and D3D11 hardware device all accessible\n";

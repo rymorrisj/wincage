@@ -5,6 +5,7 @@ import ctypes
 import json
 import logging
 import os
+import re
 import subprocess
 import threading
 from collections import defaultdict
@@ -30,8 +31,15 @@ EXE_NAME: str = "sandbox_host.exe"
 def _exe() -> Path:
     p = Path(__file__).parent / EXE_NAME
     if not p.exists():
-        raise RuntimeError(
-            f"{EXE_NAME} not found at {p}. Run build.sh to compile it."
+        raise SandboxError(
+            message=(
+                f"{EXE_NAME} not found at {p}. wincage cannot launch anything without "
+                "this compiled C++ helper, and a source checkout does not include it. "
+                "From an MSYS2 UCRT64 shell (not cmd, PowerShell or WSL bash), in the "
+                "repo or sdist root, run: bash wincage/build.sh"
+            ),
+            stage=SandboxStage.PROCESS_CREATE,
+            suggestions=["If you built with OUT_NAME, call wincage.set_exe_name() first"],
         )
     return p
 
@@ -59,13 +67,7 @@ def _build_stdin_payload(config: SandboxConfig) -> dict:
     }
 
 def _kill_and_drain(proc: subprocess.Popen) -> str:
-    """Kill *proc* and drain its pipes.
-
-    Used when launch() aborts after the host has spawned; without this the
-    host keeps running untracked and can block writing to an unread stderr pipe.
-
-    Returns the decoded stderr text, or an empty string if there is none.
-    """
+    """Kill *proc* and return its decoded stderr, or an empty string."""
     proc.kill()
     try:
         _, stderr_bytes = proc.communicate(timeout=5)
@@ -77,10 +79,9 @@ def _kill_and_drain(proc: subprocess.Popen) -> str:
 
 
 def _drain_stderr(proc: subprocess.Popen) -> None:
-    """Read and discard the host's stderr until it closes.
+    """Log the host's stderr at DEBUG until it closes.
 
-    Runs for the life of a successfully launched host; without this nothing
-    reads its pipe, so it blocks writing once the OS pipe buffer fills.
+    An unread pipe would block the host once the OS buffer fills.
     """
     try:
         for line in iter(proc.stderr.readline, b""):
@@ -91,17 +92,18 @@ def _drain_stderr(proc: subprocess.Popen) -> None:
         pass
 
 
-# DWORD-sized for win32 PID; Windows never assigns PIDs anywhere near the top
-# of that range, so this is a sanity check against a corrupted/malicious value, not a real limit.
+# Rejects corrupted values only; Windows never assigns PIDs near this bound.
 _MAX_SANE_PID = 0x7FFFFFFF
 
-# Upper bound for a duplicated Win32 HANDLE value (pointer-sized on x64);
-# a sanity check against a corrupted/malicious value, not a real limit.
+# The x64 pointer width. Rejects only values that cannot be a HANDLE at all; a
+# wrong but in-range value still passes.
 _MAX_SANE_HANDLE = 0xFFFFFFFFFFFFFFFF
 
-# How long launch() waits for the host's handshake line on stdout before
-# killing it and giving up.
+# Covers everything the host does before "started", including every DACL grant walk.
 _HANDSHAKE_TIMEOUT_SECONDS = 15.0
+
+# The documented CreateAppContainerProfile name limits.
+_MONIKER_PATTERN = re.compile(r"[-_. A-Za-z0-9]{1,64}")
 
 
 def _validate(config: SandboxConfig) -> None:
@@ -109,18 +111,24 @@ def _validate(config: SandboxConfig) -> None:
 
     if not config.moniker:
         errors.append("moniker must not be empty")
+    elif not _MONIKER_PATTERN.fullmatch(config.moniker):
+        errors.append(
+            f"moniker {config.moniker!r} must be at most 64 characters, using only "
+            "ASCII letters, digits, space, '-', '_' and '.' (no backslash)"
+        )
     if not config.exe_path:
         errors.append("exe_path must not be empty")
     if not Path(config.exe_path).is_file():
         errors.append(f"exe_path does not exist: {config.exe_path}")
     if not (1 <= config.cpu_max_rate <= 100):
-        errors.append("cpu_max_rate must be 1–100")
+        errors.append("cpu_max_rate must be 1 to 100")
     if not (1 <= config.cpu_min_rate <= 100):
-        errors.append("cpu_min_rate must be 1–100")
+        errors.append("cpu_min_rate must be 1 to 100")
     if config.cpu_min_rate > config.cpu_max_rate:
         errors.append("cpu_min_rate must not exceed cpu_max_rate")
-    if config.memory_limit_mb is not None and config.memory_limit_mb <= 0:
-        errors.append("memory_limit_mb must be a positive integer or None")
+    max_mb = _win32_types._MAX_MEMORY_LIMIT_MB
+    if config.memory_limit_mb is not None and not 0 < config.memory_limit_mb <= max_mb:
+        errors.append(f"memory_limit_mb must be None or 1 to {max_mb}")
     for i, bf in enumerate(config.broker_files):
         where = f"broker_files[{i}] ({bf.path})"
         if bf.access not in get_args(Access):
@@ -143,34 +151,30 @@ class SandboxHandle:
     moniker: str
     container_sid: str
     pid: int
-    # A handle to the target process, duplicated across the process
-    # boundary by the host. None if the host did not report one.
+    # Owned by this object until _close_process_handle() runs or process.py claims
+    # it (reads it and sets None). Touch only under _process_handle_lock.
     process_handle: int | None = None
-    # Carried from SandboxConfig so _watch_event()'s CLEANED_UP dispatch can
-    # call revoke_grants() without needing its own thread-start arg.
     broker_files: list[BrokerFile] = field(default_factory=list)
     should_revert_grants: bool = False
     capture_target_stdout: bool = False
-    # Populated by _watch_event() from the host's final "exited" JSON line, only
-    # when capture_target_stdout was set; stays None otherwise or if parsing fails.
+    # Set just before EXITED fires, only with capture_target_stdout. Stays None if
+    # reading or parsing fails.
     target_output: str | None = field(default=None, compare=False, hash=False)
     _callbacks: dict[SandboxEvent, list[Callable[[SandboxPayload], None]]] = field(
         default_factory=lambda: defaultdict(list),
         compare=False,
         hash=False,
     )
+    _callbacks_lock: threading.Lock = field(
+        default_factory=threading.Lock, compare=False, hash=False, repr=False
+    )
     _proc: subprocess.Popen = field(compare=False, hash=False, repr=False,
                                     default=None)  # type: ignore[assignment]
-    # Set to True by _fire() once CLEANED_UP has been dispatched, so that
-    # terminate() can detect the event already fired before it registered.
     _cleaned_up: bool = field(default=False, compare=False, hash=False)
-    # Guards process_handle against a close (CLEANED_UP in _fire()) racing a
-    # read (checker.py, process.py) that wants to use it before it closes.
     _process_handle_lock: threading.Lock = field(
         default_factory=threading.Lock, compare=False, hash=False, repr=False
     )
-    # STARTED always fires before the caller can have a handle to listen on, so
-    # it's stashed here and replayed to each callback as it registers in on().
+    # STARTED precedes the caller having a handle, so on() replays it.
     _started_payload: SandboxPayload | None = field(default=None, compare=False, hash=False)
 
     def on(
@@ -178,33 +182,68 @@ class SandboxHandle:
         event: SandboxEvent,
         callback: Callable[[SandboxPayload], None],
     ) -> None:
-        self._callbacks[event].append(callback)
+        with self._callbacks_lock:
+            self._callbacks[event].append(callback)
         if event == SandboxEvent.STARTED and self._started_payload is not None:
             callback(self._started_payload)
 
+    def _off(
+        self,
+        event: SandboxEvent,
+        callback: Callable[[SandboxPayload], None],
+    ) -> None:
+        with self._callbacks_lock:
+            self._callbacks[event].remove(callback)
+
+    def _close_process_handle(self) -> None:
+        with self._process_handle_lock:
+            if self.process_handle is not None:
+                ctypes.windll.kernel32.CloseHandle(self.process_handle)
+                self.process_handle = None
+
     async def terminate(self) -> None:
-        loop = asyncio.get_event_loop()
-        cleanup_future: asyncio.Future[None] = loop.create_future()
+        """Kill the target and return once CLEANED_UP has fired."""
+        loop = asyncio.get_running_loop()
+        cleaned_up: asyncio.Future[None] = loop.create_future()
 
-        def _on_cleaned_up(payload: SandboxPayload) -> None:
-            if not cleanup_future.done():
-                loop.call_soon_threadsafe(cleanup_future.set_result, None)
+        def _resolve() -> None:
+            if not cleaned_up.done():
+                cleaned_up.set_result(None)
 
-        # Registered before inspecting _cleaned_up so a CLEANED_UP event that fires
-        # between registration and the check below still resolves the future.
+        def _on_cleaned_up(_payload: SandboxPayload) -> None:
+            loop.call_soon_threadsafe(_resolve)
+
+        # Register before reading _cleaned_up. _fire() sets the flag before it
+        # copies the listeners, so one of the two always sees the event.
         self.on(SandboxEvent.CLEANED_UP, _on_cleaned_up)
+        try:
+            if self._cleaned_up:
+                return
+            if self._proc.poll() is None:
+                self._proc.terminate()
+            await cleaned_up
+        finally:
+            self._off(SandboxEvent.CLEANED_UP, _on_cleaned_up)
 
-        if self._cleaned_up:
-            # CLEANED_UP already fired before we registered the callback;
-            # the callback will never be invoked, so resolve the future now.
-            if not cleanup_future.done():
-                cleanup_future.set_result(None)
-        elif self._proc and self._proc.poll() is None:
-            self._proc.terminate()
-            # No further wait needed. The watcher's proc.poll() fallback already
-            # detects this exit and fires CLEANED_UP, which resolves cleanup_future.
+    def _terminate_blocking(self, timeout: float | None = None) -> bool:
+        """terminate() for synchronous callers, including on a thread with a running loop.
 
-        await cleanup_future
+        Returns False if CLEANED_UP did not fire within *timeout* seconds.
+        """
+        cleaned_up = threading.Event()
+
+        def _on_cleaned_up(_payload: SandboxPayload) -> None:
+            cleaned_up.set()
+
+        self.on(SandboxEvent.CLEANED_UP, _on_cleaned_up)
+        try:
+            if self._cleaned_up:
+                return True
+            if self._proc.poll() is None:
+                self._proc.terminate()
+            return cleaned_up.wait(timeout)
+        finally:
+            self._off(SandboxEvent.CLEANED_UP, _on_cleaned_up)
 
 
 async def _watch_event(
@@ -212,9 +251,6 @@ async def _watch_event(
     handle: SandboxHandle,
     proc: subprocess.Popen,
 ) -> None:
-    import ctypes
-    import ctypes.wintypes
-
     kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
 
     SYNCHRONIZE = 0x00100000
@@ -224,11 +260,8 @@ async def _watch_event(
 
     loop = asyncio.get_event_loop()
 
-    # Started here, before any wait below. If nothing reads this pipe while the
-    # host writes its large final "exited" line, the write blocks the host inside
-    # WriteFile before it can ever signal completion, hanging every wait forever.
-    # Only started when capture_target_stdout is set, so other readers of
-    # handle._proc.stdout (e.g. wincage.checker) see no competing reader.
+    # Must start before any wait below: the final "exited" line can exceed the pipe
+    # buffer, and with no reader the host blocks before it signals completion.
     target_output_future: asyncio.Future[bytes] | None = None
     if handle.capture_target_stdout and proc.stdout is not None:
         target_output_future = loop.run_in_executor(None, proc.stdout.readline)
@@ -262,10 +295,7 @@ async def _watch_event(
             error=error_reason,
             stage=SandboxStage.WATCHDOG,
         ))
-        # Without the named event, fall back to a direct wait on the process itself
-        # so EXITED/CLEANED_UP still fire and terminate() awaits a future that only
-        # resolves via CLEANED_UP. So skipping it would hang terminate() forever.
-        loop = asyncio.get_event_loop()
+        # CLEANED_UP must still fire, or terminate() would never return.
         rc = await loop.run_in_executor(None, proc.wait)
         await _resolve_target_output()
         _fire(handle, SandboxEvent.EXITED, SandboxPayload(
@@ -287,8 +317,6 @@ async def _watch_event(
         ))
         return
 
-    loop = asyncio.get_event_loop()
-
     try:
         while True:
             result = await loop.run_in_executor(
@@ -300,8 +328,7 @@ async def _watch_event(
             if result != WAIT_TIMEOUT:
                 break
             if proc.poll() is not None:
-                # The host exited without signaling h_event; a hard host crash
-                # looks exactly like this, so this is the only way to detect it.
+                # A crashed or killed host never signals h_event.
                 break
 
         rc = proc.wait()
@@ -335,11 +362,7 @@ async def _watch_event(
 
 
 def _revert_grants_if_configured(handle: SandboxHandle) -> None:
-    """Best-effort revoke_grants() call for should_revert_grants at CLEANED_UP.
-
-    Exceptions are logged instead of raised so a revoke failure never blocks
-    cleanup or leaves SandboxHandle.terminate() hanging.
-    """
+    """Never raises: that would skip CLEANED_UP and hang terminate()."""
     if not (handle.should_revert_grants and handle.broker_files):
         return
     try:
@@ -357,20 +380,13 @@ def _fire(
     event: SandboxEvent,
     payload: SandboxPayload,
 ) -> None:
-    # Mark before calling callbacks so terminate() sees the flag even if a
-    # callback re-enters _fire or inspects _cleaned_up synchronously.
     if event == SandboxEvent.CLEANED_UP:
         handle._cleaned_up = True
-        # Only true for direct launch() callers; process.py's container path
-        # nulls this out itself once ownership passes to a SandboxProcess.
-        #
-        # Lock releases before the callback loop below. callbacks are
-        # consumer passed in, so holding it there risks a self-deadlock.
-        with handle._process_handle_lock:
-            if handle.process_handle is not None:
-                ctypes.windll.kernel32.CloseHandle(handle.process_handle)
-                handle.process_handle = None
-    for cb in handle._callbacks.get(event, []):
+        handle._close_process_handle()
+    # Copied so no lock is held while caller-supplied code runs.
+    with handle._callbacks_lock:
+        callbacks = list(handle._callbacks[event])
+    for cb in callbacks:
         try:
             cb(payload)
         except Exception:
@@ -383,11 +399,6 @@ def _fire(
 
 
 def _spawn_host(exe_path: Path) -> subprocess.Popen:
-    """Start the host executable as a subprocess with piped stdio.
-
-    Returns the Popen handle, or raises SandboxError if the process
-    could not be spawned.
-    """
     try:
         return subprocess.Popen(
             [str(exe_path)],
@@ -404,13 +415,7 @@ def _spawn_host(exe_path: Path) -> subprocess.Popen:
 
 
 def _write_handshake(proc: subprocess.Popen, config: SandboxConfig) -> None:
-    """Encode *config* as JSON and write it to the host's stdin.
-
-    Closes stdin after writing so the host sees EOF. Raises SandboxError
-    if the write fails.
-    """
-    # ensure_ascii=False so non-ASCII path characters survive as raw UTF-8;
-    # json_parse.h copies bytes verbatim, so \uXXXX escapes would corrupt them.
+    """Write *config* to the host's stdin as JSON, then close it."""
     stdin_data = json.dumps(_build_stdin_payload(config), ensure_ascii=False).encode()
     try:
         proc.stdin.write(stdin_data)
@@ -425,17 +430,7 @@ def _write_handshake(proc: subprocess.Popen, config: SandboxConfig) -> None:
 
 
 def _read_handshake_response(proc: subprocess.Popen, timeout: float) -> dict:
-    """Read and parse the host's handshake line from stdout.
-
-    Kills *proc* if no line arrives within *timeout* seconds.
-
-    Raises SandboxError for:
-    - a timeout
-    - empty output
-    - invalid JSON
-
-    Returns the parsed response dict otherwise.
-    """
+    """Parse the host's handshake line, killing *proc* if none arrives in time."""
     _timed_out = threading.Event()
 
     def _kill_on_timeout() -> None:
@@ -481,15 +476,7 @@ def _read_handshake_response(proc: subprocess.Popen, timeout: float) -> dict:
 
 
 def _validate_handshake_response(response: dict) -> int:
-    """Validate the handshake *response* and extract the child's pid.
-
-    Checks for:
-    - required fields
-    - an embedded error stage
-    - a plausible pid range
-
-    Returns the validated pid, or raises SandboxError.
-    """
+    """Return the child's pid, or raise SandboxError for an error or malformed response."""
     required = {"sid", "pid", "event_name", "stage"}
     missing = required - response.keys()
     if missing:
@@ -500,8 +487,6 @@ def _validate_handshake_response(response: dict) -> int:
         )
 
     if response.get("stage") == "error":
-        # error_stage comes from the child's JSON and isn't trusted. SandboxStage[...]
-        # raises KeyError on any non-member name, which the try/except below catches.
         error_stage_raw = str(response.get("error_stage", "PROCESS_CREATE")).upper()
         try:
             error_stage = SandboxStage[error_stage_raw]
@@ -513,10 +498,8 @@ def _validate_handshake_response(response: dict) -> int:
             suggestions=response.get("suggestions", []),
         )
 
-    # response["pid"] is child-controlled and reaches OpenProcess(PROCESS_ALL_ACCESS,
-    # ...) plus Job Object assignment with KILL_ON_JOB_CLOSE. A wrong-but-plausible
-    # integer would be destructive to an unrelated process. This range check alone
-    # does not close the PID-reuse race.
+    # job.py can open this pid and assign it to a kill-on-close job, so garbage
+    # must not get through.
     pid = response["pid"]
     if isinstance(pid, bool) or not isinstance(pid, int) or not (0 < pid <= _MAX_SANE_PID):
         raise SandboxError(
@@ -525,8 +508,7 @@ def _validate_handshake_response(response: dict) -> int:
             suggestions=[],
         )
 
-    # process_handle is optional but when present and non-null it is used directly as a Win32
-    # HANDLE. Note: a wrong but valid value would be passed straight into WinAPI calls.
+    # Used directly as a HANDLE. The range check cannot detect a wrong but valid one.
     process_handle = response.get("process_handle")
     if process_handle is not None:
         if (
@@ -549,11 +531,6 @@ def _build_sandbox_handle(
     pid: int,
     proc: subprocess.Popen,
 ) -> SandboxHandle:
-    """Build the SandboxHandle for a launched host.
-
-    Registers an ERROR listener that logs, so ERROR events are never
-    silently dropped. Returns the new handle.
-    """
     handle = SandboxHandle(
         moniker=config.moniker,
         container_sid=response["sid"],
@@ -575,8 +552,6 @@ def _build_sandbox_handle(
         stage=None,
     )
 
-    # Registered before the watcher thread starts so it's always present
-    # by the time _watch_event could fire ERROR.
     def _log_sandbox_error(payload: SandboxPayload) -> None:
         logger.error(
             "Sandbox ERROR event: moniker=%s pid=%s stage=%s error=%s",
@@ -592,11 +567,6 @@ def _start_background_threads(
     proc: subprocess.Popen,
     response: dict,
 ) -> None:
-    """Start the stderr drain and event watcher threads.
-
-    Both threads are daemon threads that run for the life of the
-    launched host.
-    """
     threading.Thread(target=_drain_stderr, args=(proc,), daemon=True).start()
 
     loop = asyncio.new_event_loop()
@@ -607,8 +577,9 @@ def _start_background_threads(
                 _watch_event(response["event_name"], handle, proc)
             )
         finally:
-            # loop.close() alone doesn't drain the default executor that
-            # run_in_executor(None, ...) lazily creates; without this its worker thread leaks.
+            # Already done on the normal path; covers a watcher that raised.
+            handle._close_process_handle()
+            # loop.close() alone leaks the default executor's worker thread.
             loop.run_until_complete(loop.shutdown_default_executor())
             loop.close()
 
@@ -616,12 +587,16 @@ def _start_background_threads(
 
 
 def launch(config: SandboxConfig) -> SandboxHandle:
+    """Start *config*'s target confined and return once it is running.
+
+    Synchronous and usable with or without a running event loop. Raises
+    SandboxError if anything fails before the target starts.
+    """
     _validate(config)
 
     proc = _spawn_host(_exe())
 
-    # success stays False until the handle and its background threads are fully
-    # up; the finally block below cleans up proc for any exception before that.
+    handle: SandboxHandle | None = None
     success = False
     try:
         _write_handshake(proc, config)
@@ -634,12 +609,19 @@ def launch(config: SandboxConfig) -> SandboxHandle:
         return handle
     finally:
         if not success:
+            if handle is not None:
+                handle._close_process_handle()
             stderr_text = _kill_and_drain(proc)
             if stderr_text:
                 logger.error("%s stderr: %s", EXE_NAME, stderr_text)
 
 
 def reset_container(moniker: str, broker_files: list[BrokerFile] | None = None) -> None:
+    """Delete the AppContainer profile for *moniker*.
+
+    Deleting the profile does not remove ACEs granted to its SID. Pass the same
+    broker_files used at launch to revoke them first.
+    """
     if not moniker:
         raise SandboxError(
             message="moniker must not be empty",
@@ -650,9 +632,6 @@ def reset_container(moniker: str, broker_files: list[BrokerFile] | None = None) 
             ],
         )
 
-    # Deleting the profile alone leaves any DACL ACEs granted to its SID orphaned.
-    # Revoking first (order doesn't matter, see revoke_grants()) closes that gap
-    # for callers who still have the broker_files list on hand.
     if broker_files:
         revoke_grants(moniker, broker_files)
 
@@ -691,15 +670,13 @@ def _parse_error_response(stdout_bytes: bytes) -> dict | None:
         return None
 
 
-def revoke_grants(moniker: str, broker_files: list[BrokerFile]) -> None:
-    """Mirror of the DACL grants launch() applies for broker_files.
+def revoke_grants(moniker: str, broker_files: list[BrokerFile]) -> int:
+    """Remove the ACEs launch() granted for *broker_files*.
 
-    - mode="grant"/"secure" entries have their ACE removed. mode="inherit"
-      never touched a DACL, so those are skipped.
-    - Stateless: pass the same broker_files list you originally granted with.
-    - Not coupled to container lifecycle: safe regardless of whether a
-      process is still running under moniker; independent of
-      reset_container().
+    - Returns how many entries carried an ACE for *moniker*. 0 means nothing
+      matched: a mistyped moniker, or grants already revoked.
+    - mode="inherit" entries never touched a DACL and are skipped.
+    - Independent of the container profile and of any running process.
     """
     if not moniker:
         raise SandboxError(
@@ -744,8 +721,6 @@ def revoke_grants(moniker: str, broker_files: list[BrokerFile]) -> None:
     if proc.returncode != 0:
         response = _parse_error_response(proc.stdout)
         if response is not None and response.get("stage") == "error":
-            # error_stage comes from the child's JSON and isn't trusted: SandboxStage[...]
-            # raises KeyError on any non-member name, which the try/except below catches.
             error_stage_raw = str(response.get("error_stage", "DACL_REVOKE")).upper()
             try:
                 error_stage = SandboxStage[error_stage_raw]
@@ -764,15 +739,12 @@ def revoke_grants(moniker: str, broker_files: list[BrokerFile]) -> None:
             suggestions=[],
         )
 
-    # SetEntriesInAclW(REVOKE_ACCESS) succeeds as a no-op on a SID with no matching
-    # ACE, so a clean return here doesn't by itself mean anything was revoked.
-    # checked_count/revoked_count let a mistyped or already-revoked moniker be
-    # told apart from one that actually had grants removed.
-    response = _parse_error_response(proc.stdout)
-    if response is not None and response.get("checked_count", 0) > 0 \
-            and response.get("revoked_count", 0) == 0:
+    counts = _parse_error_response(proc.stdout) or {}
+    revoked = counts.get("revoked_count", 0)
+    if counts.get("checked_count", 0) > 0 and revoked == 0:
         logger.warning(
             "revoke_grants for moniker '%s' matched no ACEs on any broker_files "
             "entry; the moniker may be mistyped or the grant already revoked",
             moniker,
         )
+    return revoked

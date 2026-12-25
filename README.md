@@ -6,11 +6,9 @@
 [![Native build: MSYS2 UCRT64](https://img.shields.io/badge/native%20build-MSYS2%20UCRT64-purple.svg)](https://github.com/msys2)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-wincage gives a host a control layer with hard resource limits and process isolation. GPU and audio access stay intact. Originally built as small scripts inside [Peach 1UP](https://github.com/rymorrisj/peach_1up) I extracted it out, and generalized it so as to be a more general tool for others.
+wincage runs a Windows executable with hard resource limits and process isolation, while GPU and audio access stay intact. It is for programs you did not write and cannot patch, where hangs, memory leaks and runaway CPU usage are the common failures.
 
 Windows process sandboxing. Runs an executable inside an AppContainer with a Job Object applying CPU/memory limits. Includes a diagnostic package: a baseline check that core confinement works at all, plus optional probes for whether a machine's AppContainer allows the graphics/audio API stacks a sandboxed process needs.
-
-[Peach 1UP](https://github.com/rymorrisj/peach_1up) runs a wide variety of third-party emulator software, and that software doesn't always behave. Hanging processes, memory leaks, and runaway CPU usage are common failure modes with binaries you didn't write and can't patch.
 
 | Package | Purpose |
 |---|---|
@@ -24,6 +22,9 @@ Windows process sandboxing. Runs an executable inside an AppContainer with a Job
 Confirmed on Windows 10 and 11. The Job Object CPU rate control APIs wincage uses are documented as
 available since Windows 8, so wincage may work there too, but that is unconfirmed: this project has
 never tested or run on Windows 8/8.1.
+
+Python 3.10 is the syntax floor, not a tested version. Development and live testing use 3.14, and CI
+only byte-compiles the package on the runner's default Python.
 
 ## Two isolation modes
 
@@ -54,6 +55,9 @@ The wheel ships `sandbox_host.exe`, the checker's GPU probe binaries and DLLs
 `libwinpthread-1.dll`), and the `scripts/*.ps1` diagnostics. No
 MSYS2, no GCC, nothing beyond Python is needed if you just need wincage as is.
 
+A wheel only installs on the CPython version it was built with, which is 3.14 (`cp314`) for 0.2.0.
+On any other version, build from source.
+
 ### Build from source (MSYS2 UCRT64)
 
 Only needed if you're modifying the C++ source, or building from a git
@@ -72,7 +76,7 @@ Build the sandbox host from an MSYS2 UCRT64 terminal:
 
 ```sh
 bash wincage/build.sh                       # generates wincage/sandbox_host.exe
-OUT_NAME=myhost.exe bash wincage/build.sh   # custom output name
+OUT_NAME=myhost.exe bash wincage/build.sh   # custom name, then call wincage.set_exe_name("myhost.exe")
 ```
 
 Build the checker's capability probes separately if you need GPU checks:
@@ -81,7 +85,7 @@ Build the checker's capability probes separately if you need GPU checks:
 bash wincage/checker/src/build_tests.sh
 ```
 
-Outputs `test_sdl2_d3d11.exe` and `test_sdl2_opengl.exe` into `wincage/checker/src/`. `test_qt_qpa.exe` is no longer built while the Qt probe is disabled (see Known Limitations). Neither binary set is committed to git; building from a git checkout means building both yourself. (A released wheel from `pip install wincage` already includes the SDL2 probes prebuilt, see above. It does not include `test_qt_qpa.exe`.)
+Outputs `test_sdl2_d3d11.exe` and `test_sdl2_opengl.exe` into `wincage/checker/src/`, and copies `SDL2.dll` and `libwinpthread-1.dll` next to them. `test_qt_qpa.exe` is no longer built while the Qt probe is disabled (see Known Limitations). Neither binary set is committed to git; building from a git checkout means building both yourself. (A released wheel from `pip install wincage` already includes the SDL2 probes prebuilt, see above. It does not include `test_qt_qpa.exe`.)
 
 Install the Python package from the checkout:
 
@@ -109,6 +113,8 @@ config = wincage.SandboxConfig(
     skip_cpu_limit=False,          # True skips the CPU rate limit entirely; memory_limit_mb still applies
     memory_limit_mb=512,
     breakaway=False,                # True passes CREATE_BREAKAWAY_FROM_JOB, for targets whose parent job forbids a second job assignment
+    should_revert_grants=False,     # True revokes the broker_files grants just before CLEANED_UP
+    capture_target_stdout=False,    # True collects the target's stdout and stderr in handle.target_output
 )
 
 handle = wincage.launch(config)   # synchronous; raises SandboxError on failure
@@ -116,7 +122,7 @@ handle = wincage.launch(config)   # synchronous; raises SandboxError on failure
 handle.on(wincage.SandboxEvent.EXITED, lambda p: print(f"exited: {p.exit_code}"))
 handle.on(wincage.SandboxEvent.ERROR,  lambda p: print(f"error: {p.error}"))
 
-await handle.terminate()  # resolves when CLEANED_UP fires
+await handle.terminate()  # kills the target, resolves when CLEANED_UP fires
 
 wincage.reset_container("myapp.worker")  # delete a container profile later
 ```
@@ -128,8 +134,11 @@ you decide the access is no longer needed. It doesn't wait for or care about
 still running under that moniker; whether that's safe to do is on the
 caller to judge, not wincage.
 
+It returns how many entries actually carried a grant for that moniker. `0` means nothing matched, so
+the moniker may be mistyped or the grants already revoked.
+
 ```python
-wincage.revoke_grants(
+revoked = wincage.revoke_grants(
     "myapp.worker",
     broker_files=[
         wincage.BrokerFile(path="C:/data/jobs", access="rw", mode="grant"),
@@ -137,7 +146,11 @@ wincage.revoke_grants(
 )
 ```
 
-`launch()` returns a `SandboxHandle` once the child process starts. `STARTED` has already happened by the time you get the handle back, so registering a `STARTED` callback replays it immediately and synchronously. `EXITED`, `ERROR`, and `CLEANED_UP` fire later from the watcher's asyncio task. Call `launch()` from within a running event loop, or register callbacks any time before the event fires.
+`launch()` returns a `SandboxHandle` once the child process starts. `STARTED` has already happened by the time you get the handle back, so registering a `STARTED` callback replays it immediately and synchronously. `EXITED`, `ERROR`, and `CLEANED_UP` fire later on a background thread, so callbacks must be thread-safe. They are not replayed: a callback registered after the event has fired is never called.
+
+`launch()` is synchronous and does not need an event loop. `terminate()` is a coroutine and does.
+
+The target's output is not delivered to you by default. Set `capture_target_stdout=True` to collect stdout and stderr together in `handle.target_output`, which is filled in just before `EXITED` fires. The output is held in memory without a size limit.
 
 Run the baseline checker to confirm core confinement works on this host, no GPU/UI probes involved:
 
@@ -161,13 +174,17 @@ for r in run_checks(include_gpu_checks=True):
 
 `run_checks()` always runs `run_baseline_checks()` first. `run_gpu_checks()` only follows if
 `include_gpu_checks=True` (default `False`) and no baseline result is a `FAIL`. Call
-`run_gpu_checks()` directly if you want the GPU/UI probes. Each returns `list[CheckResult]` with `status` one of `PASS`, `FAIL`, `SKIP`, or `UNCONFIRMED`. `SKIP` means a GPU probe binary isn't built yet. These functions always return one of those values and do not throw on error.
+`run_gpu_checks()` directly if you want the GPU/UI probes. Each returns `list[CheckResult]` with `status` one of `PASS`, `FAIL`, `SKIP`, or `UNCONFIRMED`. `SKIP` means a probe binary is missing, older than its source, or disabled, or that a failed launch left the job limits untested.
+
+These functions report a failed check as a `CheckResult` instead of raising. A probe that runs past 30 seconds is killed and reported as `FAIL` with a timeout message. They block until finished and work with or without a running event loop. From async code, use `await asyncio.to_thread(run_checks)` so the loop is not blocked.
+
+The D3D11 probe briefly shows a small window. The OpenGL probe's window stays hidden.
 
 `UNCONFIRMED` means a baseline check (currently just the OS version floor) passed on a configuration this project hasn't verified, not a failure. `affects` is empty by default for GPU checks and always empty for baseline checks, since a baseline failure affects everything downstream. Pass your own `affects={"sdl2_d3d11": [...], ...}` mapping to `run_checks()`/`run_gpu_checks()` if you want each GPU result to carry which of your components a failure impacts.
 
 ### Runtime diagnostic scripts
 
-`wincage/scripts/` checks live instances of wincage running on a host. `Test-AppContainerStatus.ps1` and `Test-JobObjectStatus.ps1` both take `-Moniker`, matching `SandboxConfig.moniker`, or `-ProcessId` directly. See `Get-Help .\Test-AppContainerStatus.ps1 -Full` for what each check can and can't prove.
+`wincage/scripts/` checks live instances of wincage running on a host. `Test-AppContainerStatus.ps1` and `Test-JobObjectStatus.ps1` both take `-Moniker`, matching `SandboxConfig.moniker`, and an optional `-ProcessId` to check one process. `Test-JobObjectStatus.ps1` accepts `-ProcessId` on its own. Both need PowerShell 5.1 or later in Full Language Mode, because they use `Add-Type`. See `Get-Help .\Test-AppContainerStatus.ps1 -Full` for what each check can and can't prove.
 
 Use these to confirm that your use of wincage is working as expected.
 
@@ -177,45 +194,47 @@ Use these to confirm that your use of wincage is working as expected.
 <summary><b>Click to view example output</b></summary>
 
 ```
-PS> .\Test-AppContainerStatus.ps1 -Moniker "Peach1UP.duckstation.shared"
-Searching running processes for moniker 'Peach1UP.duckstation.shared' (expected SID S-1-15-2-2176738053-2059683841-676532045-2718669675-2683758908-3894446449-788966096)...
-Found 1 process(es) confirmed under moniker 'Peach1UP.duckstation.shared' (skipped 120 inaccessible process(es)):
-  PID Name                           Path
-  --- ----                           ----
-26292 duckstation-qt-x64-ReleaseLTCG C:\Path\peach_1up\emulators\duckstat...
+PS> .\Test-AppContainerStatus.ps1 -Moniker "MyApp.worker"
+Searching running processes for moniker 'MyApp.worker' (expected SID S-1-15-2-...)...
 
-PS> .\Test-AppContainerStatus.ps1 -Moniker "Peach1UP.xenia.shared"
-Searching running processes for moniker 'Peach1UP.xenia.shared' (expected SID S-1-15-2-...)...
-No running process is confined under moniker 'Peach1UP.xenia.shared' (skipped 121 inaccessible process(es)).
+Found 1 process(es) confirmed under moniker 'MyApp.worker' (skipped 120 inaccessible process(es)):
+
+  PID Name   Path
+  --- ----   ----
+18432 worker C:\apps\worker.exe
+
+PS> .\Test-AppContainerStatus.ps1 -Moniker "MyApp.other"
+Searching running processes for moniker 'MyApp.other' (expected SID S-1-15-2-...)...
+
+No running process is confined under moniker 'MyApp.other' (skipped 121 inaccessible process(es)).
 If the target process runs under another user session, re-run this script elevated to include it in the search.
 ```
 </details>
 
 **`Test-JobObjectStatus.ps1`**
 
+`True` only means the process is in some Job Object, not necessarily wincage's. The script prints a
+warning saying so. To see the actual limits, open the process in Sysinternals Process Explorer and
+check Properties > Job.
+
 <details>
 <summary><b>Click to view example output</b></summary>
 
 ```
-PS> .\Test-JobObjectStatus.ps1 -Moniker "Peach1UP.duckstation.shared"
-Searching running processes for moniker 'Peach1UP.duckstation.shared'...
-Found 1 process(es) confirmed under this moniker's AppContainer:
-  PID Name                           Path
-  --- ----                           ----
-26292 duckstation-qt-x64-ReleaseLTCG C:\Path\peach_1up\emulators\duckstat...
-Job Object status for PID 26292:
-  IsProcessInJob: True
-WARNING: This only confirms the process is in SOME Job Object, not specifically
-the sandbox package's own resource-limiting job. On Windows 11, nearly every
-process is pre-assigned to an OS-managed job by default, so True does not prove
-the app's CPU/memory limits are actually active. The container path's Job Object
-is created unnamed, so it cannot be looked up directly by moniker.
-For a definitive answer, check Sysinternals Process Explorer:
-  select the process > Properties > Job tab > view the actual configured limits.
+PS> .\Test-JobObjectStatus.ps1 -Moniker "MyApp.worker"
+Searching running processes for moniker 'MyApp.worker' (expected SID S-1-15-2-...)...
 
-PS> .\Test-JobObjectStatus.ps1 -Moniker "Peach1UP.duckstation.shared" -ProcessId 26292
-Checking Job Object status for PID 26292 (duckstation-qt-x64-ReleaseLTCG)...
-IsProcessInJob: True
+Found 1 process(es) confirmed under moniker 'MyApp.worker' (skipped 120 inaccessible process(es)). Checking Job Object status for each:
+
+  PID Name   InJob
+  --- ----   -----
+18432 worker  True
+
+WARNING: 'InJob = True' only confirms membership in SOME job, [...]
+
+PS> .\Test-JobObjectStatus.ps1 -ProcessId 18432
+Process worker (PID 18432) IS assigned to a Job Object.
+
 WARNING: [same caveat as above]
 ```
 </details>
@@ -226,18 +245,18 @@ WARNING: [same caveat as above]
 
 | Export | What it is |
 |---|---|
-| `launch(config)` | Provisions the AppContainer, starts the process, returns a `SandboxHandle`. |
+| `launch(config)` | Provisions the AppContainer, starts the process, returns a `SandboxHandle`. Synchronous, needs no event loop. |
 | `reset_container(moniker, broker_files=None)` | Deletes a provisioned AppContainer profile. Pass the same `broker_files` list you granted with to also revoke its DACL ACEs before deletion. |
-| `revoke_grants(moniker, broker_files)` | Removes the container SID's DACL ACEs for `broker_files`, the mirror of what `launch()` grants. Stateless and independent of container/process lifecycle. |
+| `revoke_grants(moniker, broker_files)` | Removes the container SID's DACL ACEs for `broker_files`, the mirror of what `launch()` grants. Returns the number of entries that had one. Stateless and independent of container/process lifecycle. |
 | `SandboxConfig` | Launch parameters: moniker, exe_path, broker_files, resource limits. |
 | `BrokerFile` | One file/directory grant entry for `SandboxConfig.broker_files`. |
-| `SandboxHandle` | Returned by `launch()`; `.on(event, callback)`, `.terminate()`. |
+| `SandboxHandle` | Returned by `launch()`; `.on(event, callback)`, `.terminate()`, `.target_output`. |
 | `SandboxEvent` | `STARTED`, `EXITED`, `ERROR`, `CLEANED_UP`. |
 | `SandboxPayload` | Passed to event callbacks. |
 | `SandboxStage` | Identifies which launch/teardown stage an error or payload refers to. |
-| `SandboxError` | Raised by `launch()`/`reset_container()`; carries `.stage` and `.suggestions`. |
-| `EXE_NAME` | Host executable name `launch()` spawns (default `"sandbox_host.exe"`). |
-| `set_exe_name(value)` | Changes `EXE_NAME` before the first `launch()` call, e.g. `wincage.set_exe_name("myhost.exe")`. |
+| `SandboxError` | Raised by `launch()`/`reset_container()`/`revoke_grants()`; carries `.stage` and `.suggestions`. |
+| `EXE_NAME` | Host executable name `launch()` spawns (default `"sandbox_host.exe"`). Read only: assigning to it has no effect. |
+| `set_exe_name(value)` | Changes `EXE_NAME` for later calls, e.g. `wincage.set_exe_name("myhost.exe")`. |
 | `launch_suspended(exe, args, flags, ...)` | Starts a process suspended (native or AppContainer), returns a `SandboxProcess`. |
 | `run_under_job(executable_path, ..., process, job_name, ...)` | Assigns a suspended `SandboxProcess` to a new Job Object, resumes it, returns `(SandboxProcess, WindowsJobObject)`. |
 | `SandboxProcess` | Process handle from `launch_suspended()`/`run_under_job()`; `.poll()`, `.terminate()`, `.kill()`, `.wait()`, `.resume()`. |
@@ -249,7 +268,7 @@ WARNING: [same caveat as above]
 |---|---|---|
 | `"r"` | `FILE_GENERIC_READ` | Opening specific files whose names you already know. |
 | `"rw"` | `FILE_GENERIC_READ` + `FILE_GENERIC_WRITE` | Same, plus writing those files. |
-| `"x"` | `FILE_TRAVERSE` | Passing through a directory to reach a path below it, without listing its contents. |
+| `"x"` | `FILE_TRAVERSE` + `FILE_READ_ATTRIBUTES` | Passing through a directory to reach a path below it, without listing its contents. |
 | `"rx"` | `FILE_GENERIC_READ` + `FILE_TRAVERSE` | Listing a directory's contents. `"r"` alone can't: Windows denies a directory enumeration request unless traverse is granted too. |
 | `"rwx"` | `FILE_GENERIC_READ` + `FILE_GENERIC_WRITE` + `FILE_GENERIC_EXECUTE` | Reading, writing and running files. With `"grant"` on a directory, the target can run anything it can write there, so grant it narrowly. |
 
@@ -261,7 +280,7 @@ Any other access string is rejected by `launch()` with a `SandboxError` at `CONF
 |---|---|---|
 | `"secure"` | Sets a DACL ACE on the existing file/directory for the container SID, no propagation. | A single existing file. |
 | `"grant"` | Sets a DACL ACE and propagates it across the existing tree under `path`. | A directory the target needs to browse or write into. |
-| `"inherit"` | Never touches the DACL. The host opens `path` with an inheritable handle and passes its value to the child as the environment variable `SANDBOX_HANDLE_<i>`, where `<i>` is that entry's index in `broker_files`. The child reads `SANDBOX_HANDLE_<i>` and casts it back to a `HANDLE` to use the file the host already opened. | A single file, when you'd rather not touch the filesystem ACL at all. Files only: `launch()` rejects `"inherit"` on a directory, since the host opens a single file handle. |
+| `"inherit"` | Never touches the DACL. The host opens `path` with an inheritable handle and passes its value to the child as the environment variable `SANDBOX_HANDLE_<i>`, where `<i>` is that entry's index in the whole `broker_files` list, so the numbering has gaps when other modes are mixed in. The child reads `SANDBOX_HANDLE_<i>` and casts it back to a `HANDLE` to use the file the host already opened. | A single file, when you'd rather not touch the filesystem ACL at all. Files only: `launch()` rejects `"inherit"` on a directory, since the host opens a single file handle. |
 
 Any other mode string is rejected by `launch()` with a `SandboxError` at `CONFIG_VALIDATION`.
 
@@ -269,7 +288,7 @@ Any other mode string is rejected by `launch()` with a `SandboxError` at `CONFIG
 
 | Export | What it is |
 |---|---|
-| `run_checks(moniker_prefix=..., affects=..., include_gpu_checks=False)` | Runs `run_baseline_checks()`, then `run_gpu_checks()` too if `include_gpu_checks=True` and the baseline didn't `FAIL`. Never raises for a per-check failure. |
+| `run_checks(moniker_prefix=..., affects=..., include_gpu_checks=False)` | Runs `run_baseline_checks()`, then `run_gpu_checks()` too if `include_gpu_checks=True` and the baseline didn't `FAIL`. Blocks. Never raises for a per-check failure. |
 | `run_baseline_checks(moniker_prefix=...)` | Runs the OS version, AppContainer, Job Object, and launch/terminate baseline checks. No GPU/windowing dependency. Never raises for a per-check failure. |
 | `run_gpu_checks(moniker_prefix=..., affects=...)` | Runs the D3D11/OpenGL/Qt capability probes. Never raises for a per-probe failure. |
 | `CheckResult` | `name`, `status`, `message`, `affects`. |
@@ -291,13 +310,13 @@ wincage/                  # sandbox core
 ├── win32_types.py        # ctypes structures/constants, Win32 interop only
 ├── build.sh              # builds sandbox_host.exe
 ├── src/                  # sandbox_host.exe C++ source
-├── scripts/               # runtime diagnostic PowerShell scripts
-├── tests/                 # regression test suite (run_tests.py)
-└── checker/               # nested diagnostic subpackage
+├── scripts/              # runtime diagnostic PowerShell scripts
+├── tests/                # regression test suite (run_tests.py)
+└── checker/              # nested diagnostic subpackage
     ├── __init__.py       # public exports
     ├── checker.py        # run_checks() / run_baseline_checks() / run_gpu_checks()
     ├── results.py        # CheckResult, CheckStatus
-    └── src/               # capability-probe test programs + build_tests.sh
+    └── src/              # capability-probe test programs + build_tests.sh
 ```
 
 ## Tests, diagnostics, and checks
@@ -335,7 +354,6 @@ This repo has three separate things that look like "tests":
 ## Backlog
 
 - Capability requests: AppContainer grants zero capabilities by default (no network, no device/sensor access), and there is currently no `SandboxConfig` option to request specific capabilities for a confined process.
-- `revoke_grants()` only logs a warning on a no-op revoke (moniker matches nothing). Could return a structured result instead of/alongside logging, so a caller can detect this programmatically.
 - `qt_qpa` probe: re-enable once `test_qt_qpa.exe`'s unresolved runtime DLL dependency (`STATUS_DLL_NOT_FOUND`) is fixed, rebuild it into `wincage/checker/src/` so the wheel ships it again. See Known Limitations above.
 
 ## Security disclaimer

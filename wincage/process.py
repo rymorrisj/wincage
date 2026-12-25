@@ -16,7 +16,6 @@ Both functions take already-resolved values rather than reading any
 configuration themselves.
 """
 
-import asyncio
 import ctypes
 import ctypes.wintypes
 import logging
@@ -64,8 +63,7 @@ def _launch_native(
     si.wShowWindow = _SW_SHOWNORMAL
     pi = PROCESS_INFORMATION()
 
-    # CREATE_SUSPENDED: the process must not run before the Job Object limits
-    # are applied and it is assigned, so it can never execute uncapped.
+    # Suspended so it can never run before the Job Object limits apply.
     suspended_flags = creation_flags | _CREATE_SUSPENDED
 
     logger.debug(
@@ -93,8 +91,6 @@ def _launch_native(
             f"Error code: {error_code}."
         )
 
-    # Retain hThread, it is needed for ResumeThread after Job Object
-    # assignment. resume() (or _close_handles() on teardown) closes it.
     return SandboxProcess(
         pid=pi.dwProcessId,
         process_handle=pi.hProcess,
@@ -110,7 +106,6 @@ def _launch_in_container(
     sandbox_config: SandboxConfig,
     cwd: str | None = None,
 ) -> SandboxProcess:
-    """Launch a process in a Windows AppContainer via the sandbox package."""
     logger.debug(
         "launch_suspended (container): exe=%s cwd=%s flags=%#x args=%s",
         executable_path, cwd, creation_flags, args,
@@ -126,17 +121,15 @@ def _launch_in_container(
 
     sandbox_handle = _sandbox.launch(sandbox_config)
 
-    # The host hands over its own duplicated handle instead of Python reopening
-    # by pid, closing a pid-reuse race window. The claim (grab + null) happens
-    # under the same lock CLEANED_UP's close uses, and must not wrap any wait
-    # for CLEANED_UP or the two would deadlock each other.
+    # Claims ownership: once this is None, SandboxHandle will not close it. Never
+    # wait for CLEANED_UP under this lock, since firing CLEANED_UP takes it too.
     with sandbox_handle._process_handle_lock:
         win32_handle = sandbox_handle.process_handle
         sandbox_handle.process_handle = None
 
     if win32_handle is None:
         try:
-            asyncio.run(sandbox_handle.terminate())
+            sandbox_handle._terminate_blocking()
         except Exception as te:
             logger.warning(
                 "Failed to terminate container pid %d after missing "
@@ -144,8 +137,8 @@ def _launch_in_container(
                 sandbox_handle.pid, te,
             )
         raise RuntimeError(
-            f"sandbox_host.exe did not report a process_handle for "
-            f"container pid {sandbox_handle.pid}. It may be an older build."
+            f"No process_handle for container pid {sandbox_handle.pid}: the process "
+            "exited before it could be claimed, or sandbox_host.exe is an older build."
         )
 
     return SandboxProcess(
@@ -225,8 +218,6 @@ def run_under_job(
             else:
                 job_object.set_memory_limit(job_object.memory_limit_mb)
         else:
-            # Limits were already enforced inside sandbox_host.exe's own Job
-            # Object; only kill-on-close is set so closing this handle still kills it.
             job_object.set_kill_on_close()
     except Exception as e:
         # TerminateProcess works on a suspended process, so there is no need
@@ -251,8 +242,6 @@ def run_under_job(
         job_object.add_process(process)
     except RuntimeError as exc:
         if "retry_with_breakaway" not in str(exc):
-            # Kill while still suspended; resuming first would let a doomed
-            # process run uncapped.
             try:
                 process.kill()
                 process.wait()
@@ -266,26 +255,14 @@ def run_under_job(
         _needs_breakaway_retry = True
 
     if _needs_breakaway_retry:
-        # Bounds the wait on the first attempt's stub so a stalled process can't
-        # leak a handle into the retry; force-kills it if it hasn't exited in time.
         if process.sandbox_handle is not None:
             stub = process.sandbox_handle
             try:
-                asyncio.run(asyncio.wait_for(stub.terminate(), timeout=5.0))
-            except asyncio.TimeoutError:
-                logger.error(
-                    "sandbox_host stub did not exit within timeout for pid=%s "
-                    "during breakaway retry teardown; force-killing", process.pid,
-                )
-                stub_proc = getattr(stub, "_proc", None)
-                if stub_proc is not None:
-                    try:
-                        stub_proc.kill()
-                    except Exception as exc_kill:
-                        logger.error(
-                            "force-kill of sandbox_host stub failed for pid=%s: %s",
-                            process.pid, exc_kill,
-                        )
+                if not stub._terminate_blocking(timeout=5.0):
+                    logger.error(
+                        "sandbox_host stub did not clean up within timeout for pid=%s "
+                        "during breakaway retry teardown", process.pid,
+                    )
             except Exception as exc:
                 logger.error(
                     "stub termination failed for pid=%s during breakaway retry teardown: %s",
@@ -293,8 +270,6 @@ def run_under_job(
                 )
             finally:
                 process.sandbox_handle = None
-        # Kill while still suspended; resuming first would let a doomed
-        # process run uncapped.
         try:
             process.kill()
             process.wait()
@@ -324,8 +299,6 @@ def run_under_job(
         try:
             job_object.add_process(process)
         except Exception as exc3:
-            # Kill while still suspended; resuming first would let a doomed
-            # process run uncapped.
             try:
                 process.kill()
                 process.wait()
@@ -359,9 +332,6 @@ def run_under_job(
             raise RuntimeError(
                 f"Failed to resume process {process.pid} after job assignment: {exc}"
             )
-
-    # The process handle stays open here so SandboxProcess.poll() can call
-    # GetExitCodeProcess; _close_handles() closes it once the exit is observed.
 
     # The caller must also retain job_object: it holds the only handle to a
     # KILL_ON_JOB_CLOSE job, so dropping it terminates the target.

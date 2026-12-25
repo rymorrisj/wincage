@@ -1,5 +1,6 @@
 [build-system]
-requires = ["setuptools>=68"]
+# 77 is the first release that accepts an SPDX license string.
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,22 +8,33 @@ name = "wincage"
 version = "0.2.0"
 description = "Windows AppContainer + Job Object process sandbox, driven by a separate C++ helper process for crash-fault containment, plus a diagnostic capability-probe package."
 readme = "README.md"
-# process.py uses bare `str | None` union syntax without `from __future__
-# import annotations`, which needs native PEP 604 support (3.10+).
+license = "MIT"
+license-files = ["LICENSE"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: Microsoft :: Windows :: Windows 10",
+    "Operating System :: Microsoft :: Windows :: Windows 11",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Security",
+]
+# process.py evaluates `str | None` annotations at runtime, which needs 3.10.
 requires-python = ">=3.10"
-# Every import across wincage/ and wincage/checker/ is stdlib-only or a
-# same-package relative import. Zero non-stdlib runtime dependency.
 dependencies = []
 
-# This directory is the wincage package root: wincage/ plus its nested
-# wincage.checker/ subpackage. The application-specific adapter layer that
-# originally wrapped it stays behind in that application's own tree.
+[project.urls]
+Homepage = "https://github.com/rymorrisj/wincage"
+Repository = "https://github.com/rymorrisj/wincage"
+Issues = "https://github.com/rymorrisj/wincage/issues"
+
 [tool.setuptools]
 packages = ["wincage", "wincage.checker"]
+# Defaults to true, which would copy the sources MANIFEST.in adds to the sdist
+# into the wheel as well.
+include-package-data = false
 
-# Scoped to exactly the prebuilt binaries the runtime needs. Not src/* or
-# checker/src/*: both src/ dirs also hold .cpp/.h sources and build_tests.sh,
-# which must stay out of the wheel.
+# Runtime files only. C++ sources and build scripts ship in the sdist.
 [tool.setuptools.package-data]
 wincage = ["sandbox_host.exe", "scripts/*.ps1"]
 "wincage.checker" = ["src/*.exe", "src/*.dll"]

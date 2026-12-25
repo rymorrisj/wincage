@@ -38,13 +38,9 @@ SDL_LIBS=$(sdl2-config --libs | sed 's/-lSDL2main//g' | sed 's/-mwindows//g')
 #     BUILD_QT=0
 # fi
 
-# ── Build ────────────────────────────────────────────────────────────────────
-
 # ── Runtime linking ──────────────────────────────────────────────────────────
-# End users run the packaged app without MSYS2's ucrt64/bin on PATH, so the
-# MinGW C++ runtime must not be a runtime DLL dependency. SDL2 itself has no
-# static build in the MSYS2 package, so SDL2.dll is copied next to each exe
-# below instead.
+# Probes run without MSYS2 on PATH: the C++ runtime is linked statically, and the
+# DLLs that cannot be are copied next to the exes below.
 RUNTIME_FLAGS="-static-libgcc -static-libstdc++"
 
 echo "Building test_sdl2_d3d11.exe ..."
@@ -69,7 +65,6 @@ echo "Copying libwinpthread-1.dll from $SDL_BINDIR ..."
 cp "$SDL_BINDIR/libwinpthread-1.dll" "$SCRIPT_DIR/libwinpthread-1.dll"
 
 # if [[ "$BUILD_QT" -eq 1 ]]; then
-#     QT_FLAGS=$(pkg-config --cflags --libs Qt5Widgets)
 #     echo "Building test_qt_qpa.exe ..."
 #     g++ -std=c++20 -Wall -Wextra -O2 ${RUNTIME_FLAGS} \
 #         $(pkg-config --cflags Qt5Widgets) \
@@ -103,4 +98,4 @@ echo "SKIP: test_qt_qpa.exe (Qt support disabled, see README Known Limitations)"
 echo ""
 echo "Done. Run from Python:"
 echo "  from wincage.checker import run_checks"
-echo "  results = run_checks()"
+echo "  results = run_checks(include_gpu_checks=True)"

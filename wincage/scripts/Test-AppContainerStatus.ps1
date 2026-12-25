@@ -1,3 +1,5 @@
+#Requires -Version 5.1
+
 <#
 .SYNOPSIS
     Finds and/or confirms which running process(es) are AppContainer-confined
@@ -7,7 +9,7 @@
     Test-AppContainerStatus derives the AppContainer SID that -Moniker would
     produce, using the same Win32 call the sandbox package itself uses
     (DeriveAppContainerSidFromAppContainerName, see ../src/container.cpp,
-    AppContainer::provision()), then compares it against running processes'
+    AppContainer::derive_sid()), then compares it against running processes'
     actual token AppContainer SID (TokenAppContainerSid).
 
     Two modes:
@@ -18,13 +20,8 @@
       Processes that cannot be opened (access denied, already exited between
       enumeration and check) are skipped and counted, not treated as errors,
       that is expected for processes owned by other users or protected by the
-      OS. There is no reliable way to pre-filter this enumeration by process
-      name: a moniker names an AppContainer profile, not an executable, and
-      nothing ties the two together in advance, so every running process has
-      to be checked. The per-process check is cheap (OpenProcess,
-      OpenProcessToken, one GetTokenInformation call), so a full enumeration
-      is the correct, simple approach for a diagnostic tool even on a system
-      with a few hundred processes.
+      OS. A moniker names an AppContainer profile, not an executable, so the
+      search cannot be narrowed by process name.
 
       Single-process mode (-ProcessId supplied): skips enumeration entirely
       and checks only that one process, faster and narrower when you already
@@ -35,7 +32,7 @@
 .PARAMETER Moniker
     The sandbox package moniker to search or verify against, the same string
     passed as SandboxConfig.moniker when the process was launched (see the
-    moniker section of ../../README.md).
+    Usage section of ../../README.md in the repository).
 
 .PARAMETER ProcessId
     Optional. The process ID (PID) of a specific running process to check
@@ -70,6 +67,10 @@
     Opening another user's process token typically requires an elevated
     (Run as Administrator) PowerShell session; processes that cannot be
     opened are skipped in discovery mode rather than failing the whole run.
+
+    Prerequisite: the script compiles its Win32 bindings with Add-Type, which
+    Constrained Language Mode (AppLocker or WDAC policy) blocks. Check
+    $ExecutionContext.SessionState.LanguageMode reports FullLanguage.
 #>
 [CmdletBinding()]
 param(
@@ -80,7 +81,7 @@ param(
     [int]$ProcessId
 )
 
-Set-StrictMode -Version Latest
+Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
 
 if (-not ('SandboxDiagnostics.AppContainerNative' -as [type])) {
@@ -168,10 +169,7 @@ function Get-ExpectedMonikerSidString {
     }
 }
 
-# Queries a single process's token AppContainer SID as a string, or $null if
-# the process is not AppContainer-confined. Throws on any failure to open the
-# process/token; callers in discovery mode catch this and skip-and-count
-# rather than aborting the whole enumeration.
+# Returns $null if the process is not confined. Throws if it cannot be opened.
 function Get-ProcessAppContainerSidString {
     param([int]$TargetPid)
 
@@ -193,13 +191,8 @@ function Get-ProcessAppContainerSidString {
             throw (New-Object System.ComponentModel.Win32Exception([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))
         }
 
-        # TOKEN_APPCONTAINER_INFORMATION is { PSID TokenAppContainer; }, one
-        # pointer field, but GetTokenInformation's required buffer also has to
-        # hold the SID bytes that pointer references, appended after the
-        # struct. A fixed IntPtr.Size buffer is only big enough for the
-        # pointer itself and fails with ERROR_INSUFFICIENT_BUFFER (122) for
-        # any process that actually has a non-null AppContainer SID, so the
-        # size has to come from a first probing call rather than be assumed.
+        # The buffer holds one pointer plus the SID bytes it points at, so the
+        # size must come from a probing call.
         $requiredLength = 0
         [SandboxDiagnostics.AppContainerNative]::GetTokenInformation(
             $hToken,
@@ -225,11 +218,7 @@ function Get-ProcessAppContainerSidString {
             throw (New-Object System.ComponentModel.Win32Exception([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))
         }
 
-        # First IntPtr.Size bytes of the buffer are the TokenAppContainer
-        # field; on a confined process it points at the SID bytes appended
-        # right after it in this same allocation, on an unconfined process
-        # it is IntPtr.Zero. Convert to a string SID before this function
-        # returns and its finally block frees infoBuffer.
+        # Points into infoBuffer, so convert it before the finally block frees that.
         $sidPtr = [System.Runtime.InteropServices.Marshal]::ReadIntPtr($infoBuffer)
         if ($sidPtr -eq [IntPtr]::Zero) {
             return $null
@@ -284,7 +273,7 @@ try {
     Write-Host "Searching running processes for moniker '$Moniker' (expected SID $expectedSidString)..."
 
     $allProcesses = Get-Process
-    $matches = New-Object System.Collections.Generic.List[object]
+    $confined = New-Object System.Collections.Generic.List[object]
     $skipped = 0
 
     foreach ($proc in $allProcesses) {
@@ -297,18 +286,20 @@ try {
         }
 
         if ($sidString -eq $expectedSidString) {
-            $matches.Add([pscustomobject]@{
+            # Path can be unreadable even when the token was not; still report the match.
+            $path = try { $proc.Path } catch { '<unavailable>' }
+            $confined.Add([pscustomobject]@{
                 PID  = $proc.Id
                 Name = $proc.ProcessName
-                Path = $proc.Path
+                Path = $path
             })
         }
     }
 
     Write-Host ""
-    if ($matches.Count -gt 0) {
-        Write-Host "Found $($matches.Count) process(es) confirmed under moniker '$Moniker' (skipped $skipped inaccessible process(es)):" -ForegroundColor Green
-        $matches | Format-Table -AutoSize | Out-Host
+    if ($confined.Count -gt 0) {
+        Write-Host "Found $($confined.Count) process(es) confirmed under moniker '$Moniker' (skipped $skipped inaccessible process(es)):" -ForegroundColor Green
+        $confined | Format-Table -AutoSize | Out-Host
         exit 0
     }
     else {

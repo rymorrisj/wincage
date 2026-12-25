@@ -23,11 +23,7 @@ static std::string hex32(DWORD v) {
 static std::wstring to_wide(const std::string& s) {
     if (s.empty()) return {};
     int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
-    // Guards the `n - 1` below: on failure n is 0, and std::wstring(-1, ...) would
-    // reinterpret that as a huge size_t allocation request.
-    //
-    // dwFlags is 0, so malformed UTF-8 is silently replaced with U+FFFD rather
-    // than failing; this is not an input validity check.
+    // Not a validity check: with dwFlags 0, malformed UTF-8 becomes U+FFFD.
     if (n <= 0) {
         throw std::runtime_error(
             "MultiByteToWideChar (size query) failed (" + hex32(GetLastError()) + ")");
@@ -40,10 +36,7 @@ static std::wstring to_wide(const std::string& s) {
     return w;
 }
 
-// Narrowing counterpart to to_wide(), used for error messages that embed a path.
-//
-// sandbox.py json.loads()es the raw bytes, so a non-ASCII path must survive as
-// valid UTF-8 rather than being mangled by a wchar-to-char truncation.
+// sandbox.py parses the output as JSON, so non-ASCII paths must stay valid UTF-8.
 static std::string to_utf8(const std::wstring& w) {
     if (w.empty()) return {};
     int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1,
@@ -78,8 +71,7 @@ static void emit_error(const std::string& stage,
 }
 
 static DWORD access_to_mask(const std::wstring& access) {
-    // An unrecognised access string falls through to read-only rather than
-    // failing; sandbox.py _validate rejects it before launch.
+    // Unknown strings fall through to read-only; sandbox.py _validate rejects them first.
     if (access == L"rw") return 0x0012019F; // FILE_GENERIC_READ | FILE_GENERIC_WRITE
     if (access == L"rwx") return 0x001201BF; // FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE
     if (access == L"x")  return 0x000000A0; // FILE_TRAVERSE | FILE_READ_ATTRIBUTES
@@ -104,13 +96,9 @@ struct LaunchConfig {
     JobConfig job_config;
     DWORD parent_pid;
     bool breakaway;
-    // Independent opt-in signal, not inferred from any broker_files mode, so
-    // callers who don't set it (every existing caller) are unaffected.
     bool capture_target_stdout;
 };
 
-// Shared by parse_config (launch) and the --revoke stdin payload: both send
-// the same array-of-{path,access,mode} shape.
 static std::vector<BrokerFile> parse_broker_files(const JVal& j) {
     std::vector<BrokerFile> out;
     for (auto& f : j.at("broker_files").arr) {
@@ -145,22 +133,17 @@ static LaunchConfig parse_config(const JVal& j) {
     // this field fails loudly instead of silently applying an unwanted CPU cap.
     cfg.job_config.skip_cpu_limit      = jc.at("skip_cpu_limit").get<bool>();
     cfg.job_config.skip_memory_limit   = jc.at("skip_memory_limit").get<bool>();
+    constexpr SIZE_T kBytesPerMb = 1024 * 1024;
     SIZE_T mb = jc.at("memory_limit_mb").get<SIZE_T>();
-    cfg.job_config.memory_limit_bytes  = mb * 1024 * 1024;
+    if (mb > static_cast<SIZE_T>(-1) / kBytesPerMb)
+        throw std::runtime_error("memory_limit_mb out of range");
+    cfg.job_config.memory_limit_bytes  = mb * kBytesPerMb;
 
     return cfg;
 }
 
-// Quotes one argument per the CommandLineToArgvW escaping rules, ported from
-// CPython's subprocess.list2cmdline.
-//
-// Without this, an argument containing '"' or ending in an odd run of '\'
-// breaks out of its quoted region and is re-read as separate arguments by
-// the child's own argv parser.
-//
-// The trailing-backslash handling is deliberately asymmetric: backslashes
-// immediately before the closing quote are doubled so they can't escape it,
-// but trailing backslashes in an unquoted argument are left as is.
+// CommandLineToArgvW escaping, ported from CPython's subprocess.list2cmdline.
+// Without it an argument can break out of its quotes and inject further arguments.
 static std::wstring quote_arg(const std::wstring& arg) {
     std::wstring result;
     bool needquote = arg.empty()
@@ -185,11 +168,9 @@ static std::wstring quote_arg(const std::wstring& arg) {
         }
     }
 
-    if (bs_count) result.append(bs_count, L'\\');
-    if (needquote) {
-        result.append(bs_count, L'\\');
-        result += L'"';
-    }
+    // Backslashes before the closing quote are doubled so they cannot escape it.
+    result.append(needquote ? bs_count * 2 : bs_count, L'\\');
+    if (needquote) result += L'"';
     return result;
 }
 
@@ -244,8 +225,7 @@ public:
 
         DWORD  count = handles.empty() ? 1 : 2;
         SIZE_T size  = 0;
-        // First call is expected to fail with ERROR_INSUFFICIENT_BUFFER; its
-        // only job is reporting the required buffer size.
+        // Fails by design with ERROR_INSUFFICIENT_BUFFER, reporting the size.
         InitializeProcThreadAttributeList(nullptr, count, 0, &size);
         buf_.assign(size, 0);
 
@@ -306,8 +286,7 @@ static int run_reset(const std::string& moniker_utf8) {
     return 0;
 }
 
-// Mirror of run_launch's broker_files loop, but every entry removes an ACE
-// instead of adding one; the first failure aborts so a revoke can't leave a stale ACE.
+// Aborts on the first failure so the caller never mistakes a partial revoke for success.
 static int run_revoke(const std::wstring& moniker,
                       const std::vector<BrokerFile>& broker_files) {
     AppContainer container(moniker);
@@ -319,15 +298,13 @@ static int run_revoke(const std::wstring& moniker,
         return 1;
     }
 
-    // Lets the caller tell "revoked something" from "matched nothing" (e.g. a
-    // mistyped moniker): SetEntriesInAclW(REVOKE_ACCESS) succeeds as a no-op
-    // either way, so the return code alone can't distinguish them.
+    // REVOKE_ACCESS succeeds even when no ACE matches, so a mistyped moniker is
+    // only visible through these counts.
     int checked_count = 0;
     int revoked_count = 0;
 
     for (const BrokerFile& bf : broker_files) {
-        // "inherit" mode never touched the DACL. grant_directory() is what
-        // grants a DACL ACE for "grant"; secure_existing_file() for "secure".
+        // "inherit" never touched the DACL.
         if (bf.mode == L"inherit") continue;
         checked_count++;
 
@@ -383,9 +360,8 @@ static int run_launch(const LaunchConfig& cfg) {
         return 1;
     }
 
-    // Every broker_files entry is mandatory: a silently skipped grant leaves the
-    // child sealed inside the AppContainer, surfacing much later as an opaque
-    // in-child failure, so any failure here aborts the launch.
+    // Any failed entry aborts the launch: a skipped grant would only surface later
+    // as an opaque failure inside the target.
     std::vector<HANDLE>       inherit_handles;
     std::vector<std::wstring> sandbox_env_vars;
 
@@ -439,19 +415,14 @@ static int run_launch(const LaunchConfig& cfg) {
                                  hex32(static_cast<DWORD>(hr)));
 
         } else {
-            // Unrecognised mode: fail rather than launch with a grant silently missing;
-            // sandbox_config.py's Literal type means reaching here means the two sides drifted.
+            // Only reachable if sandbox_config.py and this file disagree on modes.
             return fail_dacl("unrecognised broker_file mode '"
                                  + to_utf8(bf.mode) + "'",
                              bf.path, "CONFIG");
         }
     }
 
-    // capture_target_stdout is its own opt-in signal, never inferred from a
-    // broker_file entry, so it cannot silently affect a caller who doesn't set it.
-    //
-    // This pipe is entirely separate from the host's own stdout, used by
-    // emit_error/JsonOut for the JSON handshake protocol; nothing here touches that stream.
+    // Separate from the host's own stdout, which carries the JSON protocol.
     HANDLE target_stdout_read  = nullptr;
     HANDLE target_stdout_write = nullptr;
     HANDLE target_stdin        = nullptr;
@@ -473,8 +444,6 @@ static int run_launch(const LaunchConfig& cfg) {
                        "CreatePipe (target stdout) failed (" + hex32(GetLastError()) + ")");
             return 1;
         }
-        // The host's own end must not be inheritable, so a future child launched
-        // some other way from this host process can't pick it up either.
         if (!SetHandleInformation(target_stdout_read, HANDLE_FLAG_INHERIT, 0)) {
             CloseHandle(target_stdout_write);
             close_target_stdout_read();
@@ -484,8 +453,7 @@ static int run_launch(const LaunchConfig& cfg) {
             return 1;
         }
 
-        // A defined, empty stdin rather than an unset one: STARTF_USESTDHANDLES
-        // requires all three handles once set, and NUL gives well-defined EOF-on-read.
+        // STARTF_USESTDHANDLES needs all three handles; NUL reads as immediate EOF.
         SECURITY_ATTRIBUTES nul_sa = {};
         nul_sa.nLength        = sizeof(nul_sa);
         nul_sa.bInheritHandle = TRUE;
@@ -501,8 +469,6 @@ static int run_launch(const LaunchConfig& cfg) {
             return 1;
         }
 
-        // Rides the same PROC_THREAD_ATTRIBUTE_HANDLE_LIST and close_inherit_handles()
-        // cleanup as broker_files "inherit" entries, but without a SANDBOX_HANDLE_N env var.
         inherit_handles.push_back(target_stdout_write);
         inherit_handles.push_back(target_stdin);
     }
@@ -516,8 +482,6 @@ static int run_launch(const LaunchConfig& cfg) {
         return 1;
     }
 
-    // `sc` is referenced by the attribute list and must outlive every
-    // CreateProcessW call below, so it lives here.
     SECURITY_CAPABILITIES sc = {};
     sc.AppContainerSid = container.sid();
 
@@ -532,8 +496,6 @@ static int run_launch(const LaunchConfig& cfg) {
     LPCWSTR working_dir = cfg.working_dir.empty() ? nullptr
                                                   : cfg.working_dir.c_str();
 
-    // ProcThreadAttrList rebuilds and re-checks the attribute list on every call,
-    // so the breakaway retry below reuses this exact path instead of a separate copy.
     auto create_sandboxed = [&](bool breakaway,
                                 PROCESS_INFORMATION& out_pi,
                                 std::string& err) -> bool {
@@ -547,8 +509,6 @@ static int run_launch(const LaunchConfig& cfg) {
         si.lpAttributeList         = attrs.get();
 
         if (cfg.capture_target_stdout) {
-            // Fully separate from the host's own stdout: STARTUPINFO here describes
-            // the target, not this host process, so the JSON handshake stream is untouched.
             si.StartupInfo.dwFlags   |= STARTF_USESTDHANDLES;
             si.StartupInfo.hStdInput  = target_stdin;
             si.StartupInfo.hStdOutput = target_stdout_write;
@@ -615,8 +575,6 @@ static int run_launch(const LaunchConfig& cfg) {
         kill_process();
         close_target_stdout_read();
         close_inherit_handles();
-        // Embeds the HRESULT so an out-of-range cpu_min_rate/cpu_max_rate
-        // (E_INVALIDARG) reads as distinct from a SetInformationJobObject failure.
         emit_error("JOB_ASSIGN",
                    "JobObject::apply_limits failed ("
                        + hex32(static_cast<DWORD>(hr_apply_limits)) + ")");
@@ -656,12 +614,11 @@ static int run_launch(const LaunchConfig& cfg) {
     // Close our inheritable copies. The child holds inherited duplicates.
     close_inherit_handles();
 
-    // A ResumeThread failure leaves the target permanently suspended; since
-    // stage="started" hasn't been emitted yet, this is fatal here, not a successful start.
     DWORD resume_result = ResumeThread(pi.hThread);
+    DWORD resume_error  = GetLastError();
     CloseHandle(pi.hThread);
     if (resume_result == static_cast<DWORD>(-1)) {
-        std::string err = "ResumeThread failed (" + hex32(GetLastError()) + ")";
+        std::string err = "ResumeThread failed (" + hex32(resume_error) + ")";
         TerminateProcess(pi.hProcess, 0);
         CloseHandle(pi.hProcess);
         close_target_stdout_read();
@@ -669,12 +626,8 @@ static int run_launch(const LaunchConfig& cfg) {
         return 1;
     }
 
-    // Hands Python a handle to this exact process instead of a pid it would have
-    // to reopen later. A bare pid can be reused by an unrelated process in the
-    // window before Python opens it, but a duplicated handle has no such window.
-    //
-    // Access is scoped to what SandboxProcess and WindowsJobObject actually call
-    // on it: terminate, poll/wait, and job assignment.
+    // A duplicated handle rather than a pid, which could be reused before Python
+    // opens it. Access covers only terminate, poll/wait and job assignment.
     HANDLE parent_for_dup = OpenProcess(PROCESS_DUP_HANDLE, FALSE, cfg.parent_pid);
     if (!parent_for_dup) {
         std::string err = "OpenProcess(parent, PROCESS_DUP_HANDLE) failed ("
@@ -715,18 +668,15 @@ static int run_launch(const LaunchConfig& cfg) {
         .dump() << "\n";
     std::cout.flush();
 
-    // The parent handle is opened once, before the thread starts, so the wait is
-    // on this exact process object rather than re-resolving a PID Windows could
-    // reassign to an unrelated process.
-    //
-    // "started" was already reported to Python above, so a watchdog setup failure
-    // can't abort the launch; it degrades to a direct wait on the child, losing only prompt teardown.
+    // "started" is already reported, so a watchdog setup failure cannot abort the
+    // launch; it only loses parent-death teardown.
     HANDLE parent_handle = OpenProcess(SYNCHRONIZE, FALSE, cfg.parent_pid);
+    DWORD  parent_error  = GetLastError();
     HANDLE done_event    = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     bool watchdog_usable = (parent_handle != nullptr) && (done_event != nullptr);
     if (!parent_handle) {
         std::cerr << "sandbox_host: OpenProcess(parent_pid=" << cfg.parent_pid
-                  << ") failed (" << hex32(GetLastError())
+                  << ") failed (" << hex32(parent_error)
                   << "); parent-death detection disabled for this launch.\n";
     }
     if (!done_event) {
@@ -734,22 +684,12 @@ static int run_launch(const LaunchConfig& cfg) {
                   << hex32(GetLastError())
                   << "); parent-death detection disabled for this launch.\n";
     }
-    if (!watchdog_usable && parent_handle) {
-        // Watchdog would otherwise take ownership of this handle; since it
-        // won't be started, close it here instead.
-        CloseHandle(parent_handle);
-        parent_handle = nullptr;
-    }
 
     Watchdog watchdog(parent_handle, done_event);
     if (watchdog_usable) watchdog.start();
 
-    // Nothing between ResumeThread above and here depends on the target making progress, so a full pipe only stalls it
-    // transiently rather than deadlocking the host.
-    //
-    // Started here, not later (e.g. after the wait below): the target could
-    // otherwise fill the pipe and block on WriteFile before any reader exists,
-    // hanging both sides with no way for the wait below to detect or unblock it.
+    // Must start before the wait below: with no reader, a target that fills the
+    // pipe blocks forever and never exits.
     std::string target_output_buf;
     std::thread target_output_thread;
     if (cfg.capture_target_stdout) {
@@ -759,7 +699,6 @@ static int run_launch(const LaunchConfig& cfg) {
             while (ReadFile(target_stdout_read, chunk, sizeof(chunk), &n, nullptr) && n > 0) {
                 target_output_buf.append(chunk, n);
             }
-            // ReadFile failing here is ordinary pipe EOF, not a real error.
         });
     }
 
@@ -770,42 +709,37 @@ static int run_launch(const LaunchConfig& cfg) {
     } else {
         wait_result = WaitForSingleObject(pi.hProcess, INFINITE);
     }
+    DWORD wait_error = GetLastError();
 
     watchdog.stop();
 
     if (watchdog_usable && wait_result == WAIT_FAILED) {
-        // Neither "child exited" nor "parent died" was observed, so do not let
-        // this fall through and be misread as either.
         std::cerr << "sandbox_host: WaitForMultipleObjects failed ("
-                  << hex32(GetLastError())
+                  << hex32(wait_error)
                   << "); falling back to a direct wait on the child process.\n";
         wait_result = WaitForSingleObject(pi.hProcess, INFINITE);
+        wait_error  = GetLastError();
     }
 
-    // wait_handles[1] (done_event) woke the wait above, not pi.hProcess: the
-    // watchdog saw the parent die, and the child may still be running. Captured
-    // before GetExitCodeProcess so a legitimate STILL_ACTIVE result below can be
-    // told apart from an actual exit code of 259.
-    bool parent_died_first =
+    const bool target_exited = wait_result == WAIT_OBJECT_0;
+    const bool parent_died =
         watchdog_usable && wait_result == static_cast<DWORD>(WAIT_OBJECT_0 + 1);
 
     DWORD exit_code = 0;
     BOOL  got_exit_code    = GetExitCodeProcess(pi.hProcess, &exit_code);
     DWORD exit_code_error  = got_exit_code ? 0 : GetLastError();
-    bool  child_still_running =
-        parent_died_first && got_exit_code && exit_code == STILL_ACTIVE;
+    // STILL_ACTIVE (259) is also a legal exit code, so the wait result decides.
+    const bool child_still_running =
+        !target_exited && got_exit_code && exit_code == STILL_ACTIVE;
     CloseHandle(pi.hProcess);
+
+    // A live target holds the capture pipe open, so the join below would never
+    // return and the job would never close to kill it.
+    if (!target_exited) job.terminate(1);
 
     if (done_event) CloseHandle(done_event);
 
     if (cfg.capture_target_stdout) {
-        // NOTE: if wait_result resolved via done_event (parent death) rather than
-        // pi.hProcess (target exit), the target may still be running here, holding
-        // its inherited write end open. This join then blocks until the target
-        // exits or writes enough for ReadFile to return.
-        //
-        // Not resolved: a bounded wait with a forced CloseHandle(target_stdout_read)
-        // fallback would fix a stall here but was not built.
         target_output_thread.join();
         close_target_stdout_read();
     }
@@ -813,21 +747,24 @@ static int run_launch(const LaunchConfig& cfg) {
     if (!got_exit_code) {
         emit_error("PROCESS_CREATE",
                    "GetExitCodeProcess failed (" + hex32(exit_code_error) + ")");
-        // Unblocks the Python named-event watcher; it must not hang just
-        // because the exit code itself couldn't be read.
         evt.signal();
         return 1;
     }
 
-    // Unblocks the Python stdout reader.
+    if (child_still_running) {
+        if (parent_died) {
+            std::cout << JsonOut().set("stage", std::string("parent_died")).dump() << "\n";
+            std::cout.flush();
+        } else {
+            emit_error("WATCHDOG", "wait on target failed (" + hex32(wait_error) + ")");
+        }
+        evt.signal();
+        return 1;
+    }
+
     JsonOut exited_json;
     exited_json.set("stage",     std::string("exited"))
                .set("exit_code", static_cast<long long>(exit_code));
-    if (child_still_running) {
-        // exit_code above is STILL_ACTIVE because the parent died before the
-        // child did, not because the child actually exited with code 259.
-        exited_json.set("parent_died_child_running", true);
-    }
     if (cfg.capture_target_stdout) {
         exited_json.set("target_output", target_output_buf);
     }
@@ -842,8 +779,7 @@ static int run_launch(const LaunchConfig& cfg) {
 
 int main(int argc, char* argv[]) {
     if (argc == 3 && std::string(argv[1]) == "--reset") {
-        // This mode has no JSON stdout protocol to report through, so a throw out
-        // of run_reset() is caught locally and reported to stderr instead of reaching std::terminate().
+        // This mode reports through stderr, not the JSON protocol.
         try {
             return run_reset(argv[2]);
         } catch (const std::exception& ex) {
@@ -853,8 +789,6 @@ int main(int argc, char* argv[]) {
     }
 
     if (argc == 3 && std::string(argv[1]) == "--revoke") {
-        // Moniker arrives as argv, same as --reset. broker_files is a list
-        // though, so it arrives on stdin the same way launch's config does.
         std::string moniker_utf8 = argv[2];
         std::string input;
         {
@@ -874,6 +808,13 @@ int main(int argc, char* argv[]) {
                        std::string("JSON parse error: ") + ex.what());
             return 1;
         }
+    }
+
+    if (argc != 1) {
+        std::cerr << "usage: sandbox_host                    launch, JSON config on stdin\n"
+                     "       sandbox_host --reset <moniker>  delete the AppContainer profile\n"
+                     "       sandbox_host --revoke <moniker> revoke grants, JSON broker_files on stdin\n";
+        return 2;
     }
 
     std::string input;

@@ -6,16 +6,11 @@ Win32 ctypes structures and constants for wincage's Job Object layer.
   to this package.
 - These values are normally available through pywin32; they're defined
   here directly instead, to avoid that dependency.
-
-Refs:
-https://pypi.org/project/pywin32/
-https://learn.microsoft.com/en-us/windows/win32/ProcThread/processes-and-threads
 """
 
 import ctypes
 import ctypes.wintypes
 
-# Avoids a hard dependency on pywin32 at module import time.
 _CREATE_SUSPENDED = 0x00000004
 
 # Lets the child process escape the launcher's own Job Object so it can be
@@ -30,6 +25,20 @@ _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 _JOB_OBJECT_CPU_RATE_CONTROL_ENABLE        = 0x1
 _JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP      = 0x4   # requires Windows 8.1+
 _JOB_OBJECT_CPU_RATE_CONTROL_MIN_MAX_RATE  = 0x10  # requires Windows 10 version 1607 (build 14393)+
+
+# JOBOBJECTINFOCLASS values, named as in winnt.h.
+_JobObjectBasicAccountingInformation = 1
+_JobObjectExtendedLimitInformation = 9
+_JobObjectCpuRateControlInformation = 15
+
+# ProcessMemoryLimit is a byte count in a SIZE_T; larger MB values would wrap.
+_MAX_MEMORY_LIMIT_MB = ctypes.c_size_t(-1).value // (1024 * 1024)
+
+_PROCESS_TERMINATE = 0x0001
+_PROCESS_SET_QUOTA = 0x0100
+
+_WAIT_OBJECT_0 = 0x00000000
+_WAIT_TIMEOUT = 0x00000102
 
 # GetExitCodeProcess sentinel, process has not yet exited.
 _STILL_ACTIVE = 259
@@ -86,10 +95,10 @@ class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
 
 
 class JOBOBJECT_CPU_RATE_CONTROL_INFORMATION(ctypes.Structure):
-    """Hard-cap variant only. CpuRate is the first DWORD of the union;
-    with ``_JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP`` set, it holds the
-    per-interval CPU budget in units of 1/10,000 across all logical
-    processors (10,000 == 100%).
+    """CpuRate stands in for the whole union, in units of 1/100 of a percent.
+
+    - HARD_CAP: the full DWORD is the cap.
+    - MIN_MAX_RATE: low word is MinRate, high word is MaxRate.
     """
     _fields_ = [
         ("ControlFlags", ctypes.wintypes.DWORD),
@@ -107,18 +116,6 @@ class JOBOBJECT_BASIC_ACCOUNTING_INFORMATION(ctypes.Structure):
         ("TotalProcesses", ctypes.wintypes.DWORD),
         ("ActiveProcesses", ctypes.wintypes.DWORD),
         ("TotalTerminatedProcesses", ctypes.wintypes.DWORD),
-    ]
-
-
-class THREADENTRY32(ctypes.Structure):
-    _fields_ = [
-        ("dwSize", ctypes.wintypes.DWORD),
-        ("cntUsage", ctypes.wintypes.DWORD),
-        ("th32ThreadID", ctypes.wintypes.DWORD),
-        ("th32OwnerProcessID", ctypes.wintypes.DWORD),
-        ("tpBasePri", ctypes.wintypes.LONG),
-        ("tpDeltaPri", ctypes.wintypes.LONG),
-        ("dwFlags", ctypes.wintypes.DWORD),
     ]
 
 
@@ -158,14 +155,8 @@ class PROCESS_INFORMATION(ctypes.Structure):
 # kernel32 function signatures
 # ---------------------------------------------------------------------------
 #
-# An undeclared ctypes function defaults to restype=c_int (32-bit signed);
-# HANDLE is pointer-sized, so on Win64 that would truncate a returned HANDLE
-# to its low 32 bits. This works today only because Windows guarantees kernel
-# handles fit in 32 bits, not because these calls were declared correctly.
-#
-# ctypes.windll.kernel32 is a singleton with per-function caching, so declaring
-# argtypes/restype here once fixes every call site package-wide, as long as
-# this module is imported first (sandbox.py imports it only for that side effect).
+# Undeclared ctypes functions return a 32-bit int, which truncates a HANDLE.
+# windll.kernel32 caches functions, so declaring them here covers every module.
 _kernel32 = ctypes.windll.kernel32
 _wt = ctypes.wintypes
 

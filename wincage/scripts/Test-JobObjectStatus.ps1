@@ -1,3 +1,5 @@
+#Requires -Version 5.1
+
 <#
 .SYNOPSIS
     Finds running process(es) confined under a sandbox package moniker and
@@ -6,7 +8,7 @@
 .DESCRIPTION
     Test-JobObjectStatus first finds which running process(es) belong to
     -Moniker (the same AppContainer-SID matching Test-AppContainerStatus.ps1
-    performs, see ../src/container.cpp's AppContainer::provision() for the
+    performs, see ../src/container.cpp's AppContainer::derive_sid() for the
     underlying DeriveAppContainerSidFromAppContainerName mechanism), then, for
     each matched process, calls IsProcessInJob with a NULL job handle to
     determine whether it is a member of any Job Object at all.
@@ -14,8 +16,8 @@
     IMPORTANT AMBIGUITY: a NULL job handle only answers "is this process in ANY
     job", not "is it in OUR job with our specific CPU/memory limits applied."
     On Windows 11, essentially every process is pre-assigned to an OS-managed job
-    by default (see this package's own src/main.cpp, IsProcessInJob comment, and
-    the Security disclaimer section of ../../README.md). That means this check
+    by default (see the Architecture section of ../../README.md in the
+    repository). That means this check
     can report True even when the sandbox package's own resource-limiting job
     was never applied to the process. A True
     result is NOT proof that the app's CPU/memory limits are active, only that
@@ -40,9 +42,7 @@
 
       Discovery mode (default, no -ProcessId): enumerates every running
       process to find which one(s) are confined under -Moniker, using the
-      same full-enumeration approach as Test-AppContainerStatus.ps1 (there is
-      no reliable way to pre-filter by process name, a moniker names an
-      AppContainer profile, not an executable), skipping and counting
+      same full-enumeration approach as Test-AppContainerStatus.ps1, skipping and counting
       processes that cannot be opened rather than aborting. Reports Job
       Object status for every matched process.
 
@@ -52,8 +52,8 @@
       membership is not verified in this mode.
 
 .PARAMETER Moniker
-    The sandbox package moniker to search for (discovery mode) or to display
-    for context (single-process mode). Cannot disambiguate Job Object status
+    The sandbox package moniker to search for. Required in discovery mode,
+    accepted but unused with -ProcessId. Cannot disambiguate Job Object status
     itself, see DESCRIPTION.
 
 .PARAMETER ProcessId
@@ -67,7 +67,7 @@
     reports Job Object status for each.
 
 .EXAMPLE
-    .\Test-JobObjectStatus.ps1 -Moniker "MyApp.worker" -ProcessId 18432
+    .\Test-JobObjectStatus.ps1 -ProcessId 18432
 
     Checks Job Object status for PID 18432 directly, no discovery step.
 
@@ -90,21 +90,22 @@
     Opening another user's process typically requires an elevated (Run as
     Administrator) PowerShell session; processes that cannot be opened are
     skipped in discovery mode rather than failing the whole run.
+
+    Prerequisite: the script compiles its Win32 bindings with Add-Type, which
+    Constrained Language Mode (AppLocker or WDAC policy) blocks. Check
+    $ExecutionContext.SessionState.LanguageMode reports FullLanguage.
 #>
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Discovery')]
 param(
-    [Parameter(Mandatory = $false, Position = 0)]
+    [Parameter(Mandatory = $true, Position = 0, ParameterSetName = 'Discovery')]
+    [Parameter(Mandatory = $false, Position = 0, ParameterSetName = 'SingleProcess')]
     [string]$Moniker,
 
-    [Parameter(Mandatory = $false)]
+    [Parameter(Mandatory = $true, ParameterSetName = 'SingleProcess')]
     [int]$ProcessId
 )
 
-if (-not $PSBoundParameters.ContainsKey('ProcessId') -and -not $PSBoundParameters.ContainsKey('Moniker')) {
-    throw "Either -Moniker (discovery mode) or -ProcessId (single-process mode) must be supplied."
-}
-
-Set-StrictMode -Version Latest
+Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
 
 if (-not ('SandboxDiagnostics.JobObjectNative' -as [type])) {
@@ -195,10 +196,7 @@ function Get-ExpectedMonikerSidString {
     }
 }
 
-# Queries a single process's token AppContainer SID as a string, or $null if
-# the process is not AppContainer-confined. Throws on any failure to open the
-# process/token; the discovery loop below catches this and skip-and-counts
-# rather than aborting the whole enumeration.
+# Returns $null if the process is not confined. Throws if it cannot be opened.
 function Get-ProcessAppContainerSidString {
     param([int]$TargetPid)
 
@@ -220,13 +218,8 @@ function Get-ProcessAppContainerSidString {
             throw (New-Object System.ComponentModel.Win32Exception([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))
         }
 
-        # TOKEN_APPCONTAINER_INFORMATION is { PSID TokenAppContainer; }, one
-        # pointer field, but GetTokenInformation's required buffer also has to
-        # hold the SID bytes that pointer references, appended after the
-        # struct. A fixed IntPtr.Size buffer is only big enough for the
-        # pointer itself and fails with ERROR_INSUFFICIENT_BUFFER (122) for
-        # any process that actually has a non-null AppContainer SID, so the
-        # size has to come from a first probing call rather than be assumed.
+        # The buffer holds one pointer plus the SID bytes it points at, so the
+        # size must come from a probing call.
         $requiredLength = 0
         [SandboxDiagnostics.JobObjectNative]::GetTokenInformation(
             $hToken,
@@ -271,8 +264,7 @@ function Get-ProcessAppContainerSidString {
     }
 }
 
-# Opens targetPid and returns $true/$false for IsProcessInJob(NULL). Throws
-# on failure to open the process.
+# A NULL job handle asks about any job at all. Throws if the process cannot be opened.
 function Test-ProcessInAnyJob {
     param([int]$TargetPid)
 
@@ -311,7 +303,7 @@ function Write-JobAmbiguityWarning {
 }
 
 try {
-    if ($PSBoundParameters.ContainsKey('ProcessId')) {
+    if ($PSCmdlet.ParameterSetName -eq 'SingleProcess') {
         $proc = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
         if (-not $proc) {
             throw "No running process with PID $ProcessId was found."
@@ -339,7 +331,7 @@ try {
     Write-Host "Searching running processes for moniker '$Moniker' (expected SID $expectedSidString)..."
 
     $allProcesses = Get-Process
-    $matches = New-Object System.Collections.Generic.List[object]
+    $confined = New-Object System.Collections.Generic.List[object]
     $skipped = 0
 
     foreach ($proc in $allProcesses) {
@@ -352,22 +344,22 @@ try {
         }
 
         if ($sidString -eq $expectedSidString) {
-            $matches.Add($proc)
+            $confined.Add($proc)
         }
     }
 
     Write-Host ""
-    if ($matches.Count -eq 0) {
+    if ($confined.Count -eq 0) {
         Write-Host "No running process is confined under moniker '$Moniker' (skipped $skipped inaccessible process(es))." -ForegroundColor Yellow
         Write-Host "If the target process runs under another user session, re-run this script elevated to include it in the search." -ForegroundColor DarkGray
         exit 1
     }
 
-    Write-Host "Found $($matches.Count) process(es) confirmed under moniker '$Moniker' (skipped $skipped inaccessible process(es)). Checking Job Object status for each:" -ForegroundColor Green
+    Write-Host "Found $($confined.Count) process(es) confirmed under moniker '$Moniker' (skipped $skipped inaccessible process(es)). Checking Job Object status for each:" -ForegroundColor Green
 
     $anyInJob = $false
     $results = New-Object System.Collections.Generic.List[object]
-    foreach ($proc in $matches) {
+    foreach ($proc in $confined) {
         try {
             $inJob = Test-ProcessInAnyJob -TargetPid $proc.Id
         }
