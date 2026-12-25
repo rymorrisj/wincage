@@ -12,18 +12,14 @@ Run from the repo root after `pip install -e .`:
 import asyncio
 import logging
 import subprocess
+import sys
 import time
 
 import wincage
 
 
 class _CaptureHandler(logging.Handler):
-    """Collects formatted log records into a list instead of printing them.
-
-    sandbox.py's _drain_stderr logs sandbox_host.exe's own stderr via
-    logger.debug on the "wincage.sandbox" logger. This is the only 
-    host-side output currently captured anywhere.
-    """
+    """Collects sandbox_host.exe's stderr, which sandbox.py logs at DEBUG."""
 
     def __init__(self):
         super().__init__(level=logging.DEBUG)
@@ -55,7 +51,6 @@ def is_running(pid: int) -> bool:
 
 
 async def launch_tracked(config: wincage.SandboxConfig):
-    """Launch, return (handle, pid, cleaned_up_event, main_loop)."""
     pid_box = {}
     done = asyncio.Event()
     main_loop = asyncio.get_running_loop()
@@ -85,13 +80,8 @@ async def test_cpu_cap() -> bool:
         moniker="wincage.test.cpu_cap",
         exe_path=PS,
         args=["-NoProfile", "-Command",
-              # RunspacePool instead of Add-Type: Add-Type compiles C# at
-              # runtime, which shells out to a compiler and writes temp
-              # files, both of which need access this sandbox doesn't
-              # grant, so it fails almost instantly under AppContainer.
-              # RunspacePool runs plain scriptblocks as threads within
-              # this same process via PowerShell's own SDK, no
-              # compilation, no temp files, no child process spawn.
+              # Not Add-Type: it spawns a compiler and writes temp files,
+              # which fails under this AppContainer.
               "$pool = [runspacefactory]::CreateRunspacePool(1, 8); "
               "$pool.Open(); "
               "$work = { "
@@ -146,9 +136,7 @@ async def test_cpu_cap() -> bool:
     print(f"    CPU time consumed:   {cpu_elapsed_seconds:.2f}s (summed across all threads)")
     print(f"    Observed CPU usage:  {observed_pct:.1f}%  (cap is 20% of 8 cores ~ 160%; uncapped ~ 800%)")
 
-    # With 8 parallel threads on an 8-core machine, a working cap should
-    # land near 160%, an ignored cap should land near 800%. 400% is a
-    # clear midpoint, not close to either expected value.
+    # On 8 cores a working cap lands near 160% and an ignored one near 800%.
     passed = observed_pct < 400
     print(f"    {'PASS' if passed else 'FAIL'}: {'usage lands near the expected capped value, cap appears to be limiting CPU usage' if passed else 'usage lands near the uncapped value, cap does not appear to be applying'}")
     return passed
@@ -165,11 +153,8 @@ async def test_memory_cap() -> bool:
         moniker="wincage.test.memory_cap",
         exe_path=PS,
         args=["-NoProfile", "-Command",
-              # Single array holds every chunk for the process's entire
-              # lifetime, nothing is eligible for GC until the process
-              # exits, so peak committed memory should track cumulative
-              # allocation directly, unlike a workload that discards and
-              # lets the GC reclaim between iterations.
+              # Every chunk stays rooted, so GC cannot hold committed memory
+              # under the cap.
               "$ErrorActionPreference = 'Stop'; "
               "$held = New-Object 'byte[][]' 20; "
               "for ($i=0; $i -lt 20; $i++) { "
@@ -210,9 +195,6 @@ async def test_memory_cap() -> bool:
         sandbox_logger.removeHandler(capture_handler)
         sandbox_logger.setLevel(prior_level)
 
-    # Unconstrained, this script takes ~6s (20 * 300ms) to finish all
-    # allocations. If the cap is working, it should die well before that,
-    # roughly after 2 allocations (100MB) rather than all 20.
     print(f"    Time to CLEANED_UP: {elapsed:.2f}s (unconstrained would be ~6s)")
 
     exited = exited_payload.get("payload")
@@ -283,7 +265,7 @@ async def test_kill_on_close() -> bool:
     return passed
 
 
-async def main() -> None:
+async def main() -> int:
     results = {}
     results["cpu_cap"] = await test_cpu_cap()
     results["memory_cap"] = await test_memory_cap()
@@ -295,9 +277,10 @@ async def main() -> None:
 
     if all(results.values()):
         print("\nAll Job Object limit tests passed.")
-    else:
-        print("\nAt least one test failed, see output above.")
+        return 0
+    print("\nAt least one test failed, see output above.")
+    return 1
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    sys.exit(asyncio.run(main()))

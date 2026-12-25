@@ -34,7 +34,8 @@ packages = ["wincage", "wincage.checker"]
 # into the wheel as well.
 include-package-data = false
 
-# Runtime files only. C++ sources and build scripts ship in the sdist.
+# Wheel files only. MANIFEST.in keeps the binaries out of the sdist, so build the
+# wheel from the tree, not from the sdist.
 [tool.setuptools.package-data]
 wincage = ["sandbox_host.exe", "scripts/*.ps1"]
 "wincage.checker" = ["src/*.exe", "src/*.dll"]

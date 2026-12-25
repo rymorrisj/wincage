@@ -1,8 +1,8 @@
 """
 Runs one real checker probe (test_sdl2_opengl.exe) and confirms it completes
-without hanging and reports a real CheckResult. Exercises the
-should_revert_grants/timeout/mtime fixes in wincage/checker/checker.py
-together, in one real launch through wincage.launch().
+without hanging and reports a real CheckResult. Exercises the grant cleanup,
+timeout and stale-binary handling in wincage/checker/checker.py together, in
+one real launch through wincage.launch().
 
 wincage.checker.run_checks() always runs every probe in _CHECKS with no way
 to select just one, so this imports checker.py's private _run_one() directly,

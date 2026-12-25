@@ -9,6 +9,7 @@ Run from the repo root after `pip install -e .`:
     python test_memory_native.py
 """
 
+import sys
 import time
 
 from wincage.process import launch_suspended, run_under_job
@@ -16,6 +17,7 @@ from wincage.process import launch_suspended, run_under_job
 PS = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
 
 PS_COMMAND = (
+    "$ErrorActionPreference = 'Stop'; "
     "$held = New-Object 'byte[][]' 20; "
     "for ($i=0; $i -lt 20; $i++) { "
     "$held[$i] = New-Object byte[] (50MB); "
@@ -25,7 +27,7 @@ PS_COMMAND = (
 )
 
 
-def main() -> None:
+def main() -> int:
     print("==== Native (non-AppContainer) memory cap test ====")
     print("Launching via launch_suspended() + run_under_job(), memory_limit_mb=100,")
     print("same held-rooted 20x50MB workload as test_job_limits.py's AppContainer test.")
@@ -38,9 +40,7 @@ def main() -> None:
 
     t0 = time.monotonic()
     try:
-        # apply_limits=True: this Job Object numerically enforces the caps
-        # itself (the native path), rather than assuming sandbox_host.exe
-        # already did it (that's the container path, apply_limits=False).
+        # apply_limits=True because no sandbox_host.exe set the caps here.
         process, job_object = run_under_job(
             executable_path=PS,
             args=args,
@@ -58,14 +58,14 @@ def main() -> None:
         )
     except Exception as exc:
         print(f"    FAIL: run_under_job raised: {exc}")
-        return
+        return 1
 
     try:
         exit_code = process.wait(timeout_ms=15_000)
     except Exception as exc:
         print(f"    FAIL: wait() raised: {exc}")
         job_object.teardown()
-        return
+        return 1
 
     elapsed = time.monotonic() - t0
     job_object.teardown()
@@ -75,9 +75,10 @@ def main() -> None:
 
     if elapsed < 4.0:
         print("    RESULT: died early -> memory limit WAS enforced on the native path.")
-    else:
-        print("    RESULT: ran close to ~6s -> memory limit was NOT enforced on the native path either.")
+        return 0
+    print("    RESULT: ran close to ~6s -> memory limit was NOT enforced on the native path either.")
+    return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -7,6 +7,8 @@ from typing import Literal
 Access = Literal["r", "rw", "x", "rx", "rwx"]
 Mode = Literal["secure", "inherit", "grant"]
 
+_HANDSHAKE_TIMEOUT_SECONDS = 15.0
+
 
 @dataclass
 class BrokerFile:
@@ -40,6 +42,9 @@ class SandboxConfig:
     - should_revert_grants: revokes broker_files grants just before CLEANED_UP.
     - capture_target_stdout: collects stdout and stderr together in
       SandboxHandle.target_output, held in memory until the target exits.
+    - handshake_timeout_seconds: how long launch() waits for the host to report
+      the target started. The broker_files grant walk counts against it. On
+      timeout the host is killed and ACEs already granted stay.
     """
     moniker: str
     exe_path: str
@@ -53,3 +58,4 @@ class SandboxConfig:
     breakaway: bool = False
     should_revert_grants: bool = False
     capture_target_stdout: bool = False
+    handshake_timeout_seconds: float = _HANDSHAKE_TIMEOUT_SECONDS

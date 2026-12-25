@@ -66,8 +66,7 @@ def _verify_confinement(handle: SandboxHandle) -> str | None:
         ):
             return f"GetTokenInformation failed (error {_kernel32.GetLastError()})"
 
-        # TOKEN_APPCONTAINER_INFORMATION is one PSID field. Null means the
-        # process has no AppContainer SID at all, so it isn't confined.
+        # TOKEN_APPCONTAINER_INFORMATION is one PSID field, null when unconfined.
         sid_ptr = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p))[0]
         if not sid_ptr:
             return "process token has no AppContainer SID, not confined"
@@ -114,6 +113,7 @@ _PROBE_EXIT_MESSAGES: dict[str, dict[int, str]] = {
         12: "SDL_OpenAudioDevice failed, no usable audio output",
         13: "D3D11CreateDevice failed for a hardware device",
         14: "D3D11 only offered a software (WARP) adapter",
+        15: "the D3D11 adapter could not be classified as hardware or software",
     },
     "sdl2_opengl": {
         10: "SDL_Init failed for video",
@@ -230,8 +230,7 @@ def _run_one(
     config = SandboxConfig(
         moniker=f"{moniker_prefix}.{name}",
         exe_path=str(exe),
-        # Probes load DLLs (SDL2, Qt) from their own directory, and some
-        # also enumerate it during init. "rx": "r" alone can't list a directory.
+        # Probes load DLLs from their own directory and some list it, which "r" cannot.
         broker_files=[
             BrokerFile(path=str(_SRC), access="rx", mode="grant"),
         ],
@@ -257,14 +256,14 @@ def run_gpu_checks(
     moniker_prefix: str = DEFAULT_MONIKER_PREFIX,
     affects: Mapping[str, list[str]] | None = None,
 ) -> list[CheckResult]:
-    """Run every GPU/UI capability probe and return one CheckResult per probe.
+    """Run the GPU/UI capability probes.
 
-    Never raises for a probe failure. Blocks until every probe finishes, so from
-    async code call it through asyncio.to_thread(). The D3D11 probe briefly
-    shows a window.
+    - Never raises for a probe failure.
+    - Blocks until every probe finishes; from async code use asyncio.to_thread().
+    - The D3D11 probe briefly shows a window.
 
     Args:
-        moniker_prefix: namespaces the persistent per-user AppContainer
+        moniker_prefix: namespaces the per-user AppContainer
             profiles this provisions, as f"{moniker_prefix}.{check_name}".
         affects: caller's impacted-components list per check name, copied
             onto the matching CheckResult; names absent get an empty list.
@@ -295,16 +294,14 @@ def run_gpu_checks(
     return results
 
 
-# ---- Baseline checks: general-purpose, no GPU/windowing dependency ----
-
 _POWERSHELL = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
 
 # Short because the baseline process exits immediately on a healthy host.
 _BASELINE_WAIT_TIMEOUT_SECONDS = 5.0
 
-# AppContainer requires Windows 8 (6.2); below that it does not exist at all.
+# AppContainer does not exist before Windows 8 (6.2).
 _OS_VERSION_MIN_APPCONTAINER = (6, 2)
-# The floor wincage is actually tested against.
+# Oldest version wincage is tested on.
 _OS_VERSION_MIN_CONFIRMED = (10, 0)
 
 
@@ -352,7 +349,7 @@ def _run_baseline_launch(moniker_prefix: str) -> list[CheckResult]:
     )
 
     try:
-        confinement_error, cleaned_up = _launch_baseline(config)
+        confinement_error, exit_code = _launch_baseline(config)
     except Exception as exc:
         # Any stage other than JOB_ASSIGN leaves the job limits untested.
         job_failed = isinstance(exc, SandboxError) and exc.stage == SandboxStage.JOB_ASSIGN
@@ -371,6 +368,13 @@ def _run_baseline_launch(moniker_prefix: str) -> list[CheckResult]:
     finally:
         _clean_up_container(config.moniker, config.broker_files)
 
+    if exit_code is None:
+        terminate_message = f"timeout: process did not reach CLEANED_UP within {_BASELINE_WAIT_TIMEOUT_SECONDS:.0f}s and was killed"
+    elif exit_code != 0:
+        terminate_message = f"expected exit code 0, got {exit_code:#x} from the target or a sandbox host failure"
+    else:
+        terminate_message = "launched and cleanly terminated a trivial CPU-only process"
+
     return [
         CheckResult(
             name="appcontainer_confinement",
@@ -381,9 +385,8 @@ def _run_baseline_launch(moniker_prefix: str) -> list[CheckResult]:
         ),
         CheckResult(
             name="launch_terminate",
-            status=CheckStatus.PASS if cleaned_up else CheckStatus.FAIL,
-            message="launched and cleanly terminated a trivial CPU-only process" if cleaned_up
-            else f"timeout: process did not reach CLEANED_UP within {_BASELINE_WAIT_TIMEOUT_SECONDS:.0f}s and was killed",
+            status=CheckStatus.PASS if exit_code == 0 else CheckStatus.FAIL,
+            message=terminate_message,
             affects=[],
         ),
         # The host aborts the launch if a limit cannot be set, so launching at all
@@ -397,8 +400,8 @@ def _run_baseline_launch(moniker_prefix: str) -> list[CheckResult]:
     ]
 
 
-def _launch_baseline(config: SandboxConfig) -> tuple[str | None, bool]:
-    """Return (confinement error or None, whether CLEANED_UP fired in time)."""
+def _launch_baseline(config: SandboxConfig) -> tuple[str | None, int | None]:
+    """Return (confinement error or None, host exit code or None on timeout)."""
     handle = launch(config)
     try:
         confinement_error = _verify_confinement(handle)
@@ -406,7 +409,8 @@ def _launch_baseline(config: SandboxConfig) -> tuple[str | None, bool]:
         handle.on(SandboxEvent.CLEANED_UP, lambda _payload: done.set())
         # CLEANED_UP is not replayed to listeners registered after it fired.
         cleaned_up = handle._cleaned_up or done.wait(_BASELINE_WAIT_TIMEOUT_SECONDS)
-        return confinement_error, cleaned_up
+        # The watcher waits on the host before CLEANED_UP, so returncode is final.
+        return confinement_error, handle._proc.returncode if cleaned_up else None
     finally:
         _stop_host(handle)
 
@@ -414,11 +418,11 @@ def _launch_baseline(config: SandboxConfig) -> tuple[str | None, bool]:
 def run_baseline_checks(moniker_prefix: str = DEFAULT_MONIKER_PREFIX) -> list[CheckResult]:
     """Check the OS version, AppContainer, Job Object limits and launch/terminate.
 
-    Never raises for a check failure. Blocks until done, so from async code call
-    it through asyncio.to_thread().
+    - Never raises for a check failure.
+    - Blocks until done; from async code use asyncio.to_thread().
 
     Args:
-        moniker_prefix: namespaces the persistent per-user AppContainer
+        moniker_prefix: namespaces the per-user AppContainer
             profile this provisions, as f"{moniker_prefix}.baseline".
     """
     return [_check_os_version(), *_run_baseline_launch(moniker_prefix)]
@@ -431,12 +435,14 @@ def run_checks(
 ) -> list[CheckResult]:
     """Run the baseline checks, then the GPU/UI checks if requested.
 
-    A baseline FAIL skips the GPU/UI checks; SKIP and UNCONFIRMED do not. Never
-    raises for a check failure. Blocks until done, so from async code call it
-    through asyncio.to_thread().
+    Experimental: a failure cannot yet tell AppContainer blocking from an incapable machine.
+
+    - A baseline FAIL skips the GPU/UI checks; SKIP and UNCONFIRMED do not.
+    - Never raises for a check failure.
+    - Blocks until done; from async code use asyncio.to_thread().
 
     Args:
-        moniker_prefix: namespaces the persistent per-user AppContainer
+        moniker_prefix: namespaces the per-user AppContainer
             profiles this provisions, shared across baseline and GPU checks.
         affects: caller's impacted-components list per GPU check name; see
             run_gpu_checks(). Not used by baseline checks.

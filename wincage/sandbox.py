@@ -13,9 +13,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, get_args
 
-# Side-effect import: registers argtypes/restype for the kernel32 functions
-# used below (OpenEventW, WaitForSingleObject, CloseHandle) before they're called.
-from . import win32_types as _win32_types  # noqa: F401
+# Also declares the kernel32 argtypes used below.
+from . import win32_types as _win32_types
 from .sandbox_config import Access, BrokerFile, Mode, SandboxConfig
 from .sandbox_error import SandboxError
 from .sandbox_event import (
@@ -79,10 +78,7 @@ def _kill_and_drain(proc: subprocess.Popen) -> str:
 
 
 def _drain_stderr(proc: subprocess.Popen) -> None:
-    """Log the host's stderr at DEBUG until it closes.
-
-    An unread pipe would block the host once the OS buffer fills.
-    """
+    """Log the host's stderr at DEBUG. Left unread, the pipe fills and blocks the host."""
     try:
         for line in iter(proc.stderr.readline, b""):
             text = line.decode(errors="replace").rstrip()
@@ -95,12 +91,8 @@ def _drain_stderr(proc: subprocess.Popen) -> None:
 # Rejects corrupted values only; Windows never assigns PIDs near this bound.
 _MAX_SANE_PID = 0x7FFFFFFF
 
-# The x64 pointer width. Rejects only values that cannot be a HANDLE at all; a
-# wrong but in-range value still passes.
+# x64 pointer width.
 _MAX_SANE_HANDLE = 0xFFFFFFFFFFFFFFFF
-
-# Covers everything the host does before "started", including every DACL grant walk.
-_HANDSHAKE_TIMEOUT_SECONDS = 15.0
 
 # The documented CreateAppContainerProfile name limits.
 _MONIKER_PATTERN = re.compile(r"[-_. A-Za-z0-9]{1,64}")
@@ -129,6 +121,17 @@ def _validate(config: SandboxConfig) -> None:
     max_mb = _win32_types._MAX_MEMORY_LIMIT_MB
     if config.memory_limit_mb is not None and not 0 < config.memory_limit_mb <= max_mb:
         errors.append(f"memory_limit_mb must be None or 1 to {max_mb}")
+    timeout = config.handshake_timeout_seconds
+    # The range test also rejects NaN and inf. Above TIMEOUT_MAX, Timer overflows.
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not 0 < timeout <= threading.TIMEOUT_MAX
+    ):
+        errors.append(
+            "handshake_timeout_seconds must be a positive finite int or float, "
+            f"at most {threading.TIMEOUT_MAX:.0f}"
+        )
     for i, bf in enumerate(config.broker_files):
         where = f"broker_files[{i}] ({bf.path})"
         if bf.access not in get_args(Access):
@@ -415,12 +418,11 @@ def _spawn_host(exe_path: Path) -> subprocess.Popen:
 
 
 def _write_handshake(proc: subprocess.Popen, config: SandboxConfig) -> None:
-    """Write *config* to the host's stdin as JSON, then close it."""
     stdin_data = json.dumps(_build_stdin_payload(config), ensure_ascii=False).encode()
     try:
         proc.stdin.write(stdin_data)
         proc.stdin.flush()
-        proc.stdin.close()
+        proc.stdin.close()  # The host reads stdin to EOF.
     except OSError as exc:
         raise SandboxError(
             message=f"Failed to write to {EXE_NAME} stdin: {exc}",
@@ -452,9 +454,12 @@ def _read_handshake_response(proc: subprocess.Popen, timeout: float) -> dict:
 
     if _timed_out.is_set():
         raise SandboxError(
-            message=f"{EXE_NAME} did not respond within {timeout:.0f} seconds",
+            message=f"{EXE_NAME} did not respond within {timeout:g} seconds",
             stage=SandboxStage.PROCESS_CREATE,
-            suggestions=["Check for AppContainer provisioning delays or permission issues"],
+            suggestions=[
+                "Check for AppContainer provisioning delays or permission issues",
+                "Raise SandboxConfig.handshake_timeout_seconds for large broker_files trees",
+            ],
         )
 
     if not stdout_line:
@@ -508,7 +513,7 @@ def _validate_handshake_response(response: dict) -> int:
             suggestions=[],
         )
 
-    # Used directly as a HANDLE. The range check cannot detect a wrong but valid one.
+    # Used directly as a HANDLE. A wrong but in-range value cannot be detected.
     process_handle = response.get("process_handle")
     if process_handle is not None:
         if (
@@ -589,8 +594,8 @@ def _start_background_threads(
 def launch(config: SandboxConfig) -> SandboxHandle:
     """Start *config*'s target confined and return once it is running.
 
-    Synchronous and usable with or without a running event loop. Raises
-    SandboxError if anything fails before the target starts.
+    - Synchronous, with or without a running event loop.
+    - Raises SandboxError if anything fails before the target starts.
     """
     _validate(config)
 
@@ -600,7 +605,7 @@ def launch(config: SandboxConfig) -> SandboxHandle:
     success = False
     try:
         _write_handshake(proc, config)
-        response = _read_handshake_response(proc, _HANDSHAKE_TIMEOUT_SECONDS)
+        response = _read_handshake_response(proc, config.handshake_timeout_seconds)
         pid = _validate_handshake_response(response)
         handle = _build_sandbox_handle(config, response, pid, proc)
         _start_background_threads(handle, proc, response)

@@ -64,31 +64,30 @@ int main() {
         return 13;
     }
 
-    // If any query below fails, is_software stays false and the probe passes.
-    IDXGIDevice*   dxgi_dev = nullptr;
-    IDXGIAdapter*  adapter  = nullptr;
-    IDXGIAdapter1* adapter1 = nullptr;
-    bool is_software = false;
+    IDXGIDevice*       dxgi_dev = nullptr;
+    IDXGIAdapter*      adapter  = nullptr;
+    IDXGIAdapter1*     adapter1 = nullptr;
+    DXGI_ADAPTER_DESC1 desc{};
 
-    if (SUCCEEDED(device->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi_dev)))) {
-        if (SUCCEEDED(dxgi_dev->GetAdapter(&adapter))) {
-            if (SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter1), reinterpret_cast<void**>(&adapter1)))) {
-                DXGI_ADAPTER_DESC1 desc{};
-                adapter1->GetDesc1(&desc);
-                is_software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
-                adapter1->Release();
-            }
-            adapter->Release();
-        }
-        dxgi_dev->Release();
-    }
+    hr = device->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi_dev));
+    if (SUCCEEDED(hr)) hr = dxgi_dev->GetAdapter(&adapter);
+    if (SUCCEEDED(hr)) hr = adapter->QueryInterface(__uuidof(IDXGIAdapter1), reinterpret_cast<void**>(&adapter1));
+    if (SUCCEEDED(hr)) hr = adapter1->GetDesc1(&desc);
 
-    if (ctx)    ctx->Release();
-    if (device) device->Release();
+    if (adapter1) adapter1->Release();
+    if (adapter)  adapter->Release();
+    if (dxgi_dev) dxgi_dev->Release();
+    if (ctx)      ctx->Release();
+    if (device)   device->Release();
     SDL_DestroyWindow(win);
     SDL_Quit();
 
-    if (is_software) {
+    if (FAILED(hr)) {
+        std::cout << "FAIL: could not classify the D3D11 adapter, hr=0x"
+                  << std::hex << static_cast<unsigned long>(hr) << "\n";
+        return 15;
+    }
+    if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) {
         std::cout << "FAIL: D3D11 adapter is software/WARP, GPU not accessible\n";
         return 14;
     }

@@ -21,17 +21,15 @@ _REPO_ROOT = _TESTS_DIR.parents[1]
 # is noise, not signal, so the rest are marked SKIPPED instead of run.
 _GATING_TEST = "test_capture_basic.py"
 
-#  Run it by hand; see its own docstring. 
-# Process Explorer within a live 60-second window and always exits 0 regardless
-_INTERACTIVE_TESTS = "test_job_inspect.py"
+# Needs someone to inspect the live process by hand, and asserts nothing.
+_INTERACTIVE_TESTS = {"test_job_inspect.py"}
 
 _PER_TEST_TIMEOUT_SECONDS = 120
 
 
 def _discover() -> list[str]:
-    on_disk = set({p.name for p in _TESTS_DIR.glob("test_*.py")})
-    on_disk.add(_INTERACTIVE_TESTS)
-    return on_disk
+    names = {p.name for p in _TESTS_DIR.glob("test_*.py")} | _INTERACTIVE_TESTS
+    return sorted(names, key=lambda name: (name != _GATING_TEST, name))
 
 
 def _run_one(name: str) -> tuple[bool, float, str]:

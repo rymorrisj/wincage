@@ -21,6 +21,7 @@ from .win32_types import (
     _JobObjectCpuRateControlInformation,
     _JobObjectExtendedLimitInformation,
     _MAX_MEMORY_LIMIT_MB,
+    _PROCESS_QUERY_LIMITED_INFORMATION,
     _PROCESS_SET_QUOTA,
     _PROCESS_TERMINATE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -250,7 +251,7 @@ class WindowsJobObject:
             proc_handle = process.handle
         else:
             proc_handle = ctypes.windll.kernel32.OpenProcess(
-                _PROCESS_SET_QUOTA | _PROCESS_TERMINATE,
+                _PROCESS_SET_QUOTA | _PROCESS_TERMINATE | _PROCESS_QUERY_LIMITED_INFORMATION,
                 False,
                 process.pid
             )
@@ -262,10 +263,21 @@ class WindowsJobObject:
 
         try:
             _in_job = ctypes.wintypes.BOOL(False)
-            ctypes.windll.kernel32.IsProcessInJob(
+            job_note = ""  # Diagnostic only, appended to an assignment failure.
+            if not ctypes.windll.kernel32.IsProcessInJob(
                 proc_handle, None, ctypes.byref(_in_job)
-            )
-            already_in_job = bool(_in_job)
+            ):
+                error_code = ctypes.windll.kernel32.GetLastError()
+                logger.warning(
+                    "IsProcessInJob failed for pid=%s (error %d)", self.pid, error_code
+                )
+                job_note = " Job membership is unknown: IsProcessInJob failed."
+            elif _in_job:
+                job_note = (
+                    " The process is still inside an OS managed job object, "
+                    "nested assignment failed. This should not occur on Windows 8+; "
+                    "check for third party job managers or restricted environments."
+                )
 
             result = ctypes.windll.kernel32.AssignProcessToJobObject(
                 self.job_handle,
@@ -279,15 +291,9 @@ class WindowsJobObject:
                         f"Failed to add process {self.pid} to job object."
                         f" Error code: 5. retry_with_breakaway"
                     )
-                extra = (
-                    " The process is still inside an OS managed job object, "
-                    "nested assignment failed. This should not occur on Windows 8+; "
-                    "check for third party job managers or restricted environments."
-                    if already_in_job else ""
-                )
                 raise RuntimeError(
                     f"Failed to add process {self.pid} to job object."
-                    f" Error code: {error_code}.{extra}"
+                    f" Error code: {error_code}.{job_note}"
                 )
         except RuntimeError:
             raise

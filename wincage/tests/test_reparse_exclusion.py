@@ -17,6 +17,7 @@ Run from the repo root after `pip install -e .`:
 import asyncio
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -32,7 +33,7 @@ def sid_present_in_acl(path: str) -> bool:
     return "S-1-15-2-" in result.stdout
 
 
-async def main() -> None:
+async def main() -> int:
     root = Path(tempfile.mkdtemp(prefix="wincage_reparse_test_"))
     granted_dir = root / "granted"
     outside_dir = root / "outside_target"
@@ -53,7 +54,7 @@ async def main() -> None:
     )
     if result.returncode != 0:
         print(f"FAIL: could not create junction: {result.stderr or result.stdout}")
-        return
+        return 1
     print("Junction created.\n")
 
     config = wincage.SandboxConfig(
@@ -101,7 +102,8 @@ async def main() -> None:
             print("  The grant didn't even land on the intended tree, check that separately.")
 
     shutil.rmtree(root, ignore_errors=True)
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    sys.exit(asyncio.run(main()))

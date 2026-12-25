@@ -3,3 +3,5 @@ recursive-include wincage/src *.cpp *.h
 recursive-include wincage/scripts *.ps1
 include wincage/checker/src/*.cpp
 include wincage/checker/src/build_tests.sh
+# package-data puts the built binaries in the sdist too. These rules run after it.
+global-exclude *.exe *.dll
