@@ -2,16 +2,18 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import io
 import json
 import logging
 import os
 import re
+import secrets
 import subprocess
 import threading
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, get_args
+from typing import BinaryIO, Callable, get_args
 
 # Also declares the kernel32 argtypes used below.
 from . import win32_types as _win32_types
@@ -43,7 +45,7 @@ def _exe() -> Path:
     return p
 
 
-def _build_stdin_payload(config: SandboxConfig) -> dict:
+def _build_stdin_payload(config: SandboxConfig, log_token: str) -> dict:
     return {
         "moniker": config.moniker,
         "exe_path": config.exe_path,
@@ -63,27 +65,40 @@ def _build_stdin_payload(config: SandboxConfig) -> dict:
         "parent_pid": os.getpid(),
         "breakaway": config.breakaway,
         "capture_target_stdout": config.capture_target_stdout,
+        "log_token": log_token,
     }
 
-def _kill_and_drain(proc: subprocess.Popen) -> str:
-    """Kill *proc* and return its decoded stderr, or an empty string."""
+def _kill_and_drain(proc: subprocess.Popen) -> bytes:
+    """Kill *proc* and return its stderr, or nothing if it cannot be read."""
     proc.kill()
     try:
-        _, stderr_bytes = proc.communicate(timeout=5)
+        return proc.communicate(timeout=5)[1]
     except Exception:
-        stderr_bytes = b""
-    if not stderr_bytes:
-        return ""
-    return stderr_bytes.decode(errors="replace").strip()
+        return b""
 
 
-def _drain_stderr(proc: subprocess.Popen) -> None:
-    """Log the host's stderr at DEBUG. Left unread, the pipe fills and blocks the host."""
+# Bytes kept per line, so a target that never writes a newline cannot grow memory.
+_STDERR_LINE_CAP = 4096
+
+
+def _log_stderr(stream: BinaryIO, log_token: str, level: int) -> None:
+    """Log *stream* to EOF. Left unread, the pipe fills and blocks its writers.
+
+    The target can write here too, so only lines carrying *log_token* are the host's.
+    """
     try:
-        for line in iter(proc.stderr.readline, b""):
+        while line := stream.readline(_STDERR_LINE_CAP):
+            rest, marker = line, ""
+            while rest and not rest.endswith(b"\n"):
+                rest = stream.readline(_STDERR_LINE_CAP)
+                if rest.strip(b"\r\n"):
+                    marker = " [truncated]"
             text = line.decode(errors="replace").rstrip()
-            if text:
-                logger.debug("%s stderr: %s", EXE_NAME, text)
+            if text.startswith(log_token):
+                logger.log(level, "%s stderr: %s%s", EXE_NAME, text.removeprefix(log_token), marker)
+            elif text:
+                # %r, so control characters cannot fake another log line.
+                logger.log(level, "target stderr: %r%s", text, marker)
     except (OSError, ValueError):
         pass
 
@@ -265,103 +280,78 @@ async def _watch_event(
 
     # Must start before any wait below: the final "exited" line can exceed the pipe
     # buffer, and with no reader the host blocks before it signals completion.
-    target_output_future: asyncio.Future[bytes] | None = None
-    if handle.capture_target_stdout and proc.stdout is not None:
-        target_output_future = loop.run_in_executor(None, proc.stdout.readline)
+    final_line_future = loop.run_in_executor(None, proc.stdout.readline)
 
-    async def _resolve_target_output() -> None:
-        if target_output_future is None:
-            return
+    def _fire_event(
+        event: SandboxEvent,
+        stage: SandboxStage | None,
+        error: str | None,
+        exit_code: int | None = None,
+    ) -> None:
+        _fire(handle, event, SandboxPayload(
+            event=event,
+            moniker=handle.moniker,
+            pid=handle.pid,
+            exit_code=exit_code,
+            error=error,
+            stage=stage,
+        ))
+
+    async def _handle_final_line() -> str | None:
+        """Set target_output. If the host reported an error, fire ERROR and return its text."""
         try:
-            line = await target_output_future
-            if line:
-                handle.target_output = json.loads(line).get("target_output")
+            line = await final_line_future
+            if not line:  # The host was killed.
+                return None
+            final = json.loads(line)
+            if handle.capture_target_stdout:
+                handle.target_output = final.get("target_output")
+            if final.get("stage") != "error":
+                return None
+            error = str(final.get("error"))
         except Exception:
             logger.error(
-                "Failed to read target_output for moniker=%s",
+                "Failed to read %s for moniker=%s",
+                "target_output" if handle.capture_target_stdout else "the host's final line",
                 handle.moniker,
                 exc_info=True,
             )
+            return None
+        _fire_event(SandboxEvent.ERROR, _error_stage(final, SandboxStage.PROCESS_CREATE), error)
+        return error
 
     h_event = kernel32.OpenEventW(
         SYNCHRONIZE | EVENT_MODIFY_STATE,
         False,
         event_name,
     )
-    if not h_event:
-        error_reason = f"OpenEventW failed for {event_name}: {ctypes.GetLastError()}"
-        _fire(handle, SandboxEvent.ERROR, SandboxPayload(
-            event=SandboxEvent.ERROR,
-            moniker=handle.moniker,
-            pid=handle.pid,
-            exit_code=None,
-            error=error_reason,
-            stage=SandboxStage.WATCHDOG,
-        ))
-        # CLEANED_UP must still fire, or terminate() would never return.
-        rc = await loop.run_in_executor(None, proc.wait)
-        await _resolve_target_output()
-        _fire(handle, SandboxEvent.EXITED, SandboxPayload(
-            event=SandboxEvent.EXITED,
-            moniker=handle.moniker,
-            pid=handle.pid,
-            exit_code=rc,
-            error=error_reason,
-            stage=None,
-        ))
-        _revert_grants_if_configured(handle)
-        _fire(handle, SandboxEvent.CLEANED_UP, SandboxPayload(
-            event=SandboxEvent.CLEANED_UP,
-            moniker=handle.moniker,
-            pid=handle.pid,
-            exit_code=rc,
-            error=error_reason,
-            stage=SandboxStage.CLEANUP,
-        ))
-        return
+    error: str | None = None
+    if h_event:
+        try:
+            while True:
+                result = await loop.run_in_executor(
+                    None,
+                    lambda: kernel32.WaitForSingleObject(h_event, 500),
+                )
+                if result == WAIT_OBJECT_0:
+                    break
+                if result != WAIT_TIMEOUT:
+                    break
+                if proc.poll() is not None:
+                    # A crashed or killed host never signals h_event.
+                    break
+        finally:
+            kernel32.CloseHandle(h_event)
+    else:
+        error = f"OpenEventW failed for {event_name}: {ctypes.GetLastError()}"
+        _fire_event(SandboxEvent.ERROR, SandboxStage.WATCHDOG, error)
 
-    try:
-        while True:
-            result = await loop.run_in_executor(
-                None,
-                lambda: kernel32.WaitForSingleObject(h_event, 500),
-            )
-            if result == WAIT_OBJECT_0:
-                break
-            if result != WAIT_TIMEOUT:
-                break
-            if proc.poll() is not None:
-                # A crashed or killed host never signals h_event.
-                break
-
-        rc = proc.wait()
-
-        await _resolve_target_output()
-
-        payload_exited = SandboxPayload(
-            event=SandboxEvent.EXITED,
-            moniker=handle.moniker,
-            pid=handle.pid,
-            exit_code=rc,
-            error=None,
-            stage=None,
-        )
-        _fire(handle, SandboxEvent.EXITED, payload_exited)
-
-        _revert_grants_if_configured(handle)
-
-        payload_cleaned = SandboxPayload(
-            event=SandboxEvent.CLEANED_UP,
-            moniker=handle.moniker,
-            pid=handle.pid,
-            exit_code=rc,
-            error=None,
-            stage=SandboxStage.CLEANUP,
-        )
-        _fire(handle, SandboxEvent.CLEANED_UP, payload_cleaned)
-
-    finally:
-        kernel32.CloseHandle(h_event)
+    # CLEANED_UP must fire on every path, or terminate() would never return.
+    rc = await loop.run_in_executor(None, proc.wait)
+    error = await _handle_final_line() or error
+    _fire_event(SandboxEvent.EXITED, None, error, rc)
+    _revert_grants_if_configured(handle)
+    _fire_event(SandboxEvent.CLEANED_UP, SandboxStage.CLEANUP, error, rc)
 
 
 def _revert_grants_if_configured(handle: SandboxHandle) -> None:
@@ -417,8 +407,8 @@ def _spawn_host(exe_path: Path) -> subprocess.Popen:
         ) from exc
 
 
-def _write_handshake(proc: subprocess.Popen, config: SandboxConfig) -> None:
-    stdin_data = json.dumps(_build_stdin_payload(config), ensure_ascii=False).encode()
+def _write_handshake(proc: subprocess.Popen, config: SandboxConfig, log_token: str) -> None:
+    stdin_data = json.dumps(_build_stdin_payload(config, log_token), ensure_ascii=False).encode()
     try:
         proc.stdin.write(stdin_data)
         proc.stdin.flush()
@@ -480,6 +470,10 @@ def _read_handshake_response(proc: subprocess.Popen, timeout: float) -> dict:
         ) from exc
 
 
+def _error_stage(response: dict, default: SandboxStage) -> SandboxStage:
+    return SandboxStage.__members__.get(str(response.get("error_stage")).upper(), default)
+
+
 def _validate_handshake_response(response: dict) -> int:
     """Return the child's pid, or raise SandboxError for an error or malformed response."""
     required = {"sid", "pid", "event_name", "stage"}
@@ -492,15 +486,17 @@ def _validate_handshake_response(response: dict) -> int:
         )
 
     if response.get("stage") == "error":
-        error_stage_raw = str(response.get("error_stage", "PROCESS_CREATE")).upper()
-        try:
-            error_stage = SandboxStage[error_stage_raw]
-        except KeyError:
-            error_stage = SandboxStage.PROCESS_CREATE
         raise SandboxError(
             message=response.get("error", f"Unknown error from {EXE_NAME}"),
-            stage=error_stage,
+            stage=_error_stage(response, SandboxStage.PROCESS_CREATE),
             suggestions=response.get("suggestions", []),
+        )
+
+    if response["stage"] != "started":
+        raise SandboxError(
+            message=f"{EXE_NAME} reported stage {response['stage']!r} instead of 'started'",
+            stage=SandboxStage.PROCESS_CREATE,
+            suggestions=[],
         )
 
     # job.py can open this pid and assign it to a kill-on-close job, so garbage
@@ -513,19 +509,21 @@ def _validate_handshake_response(response: dict) -> int:
             suggestions=[],
         )
 
-    # Used directly as a HANDLE. A wrong but in-range value cannot be detected.
+    # Windows reads only the low 32 bits of a handle, where -1 and -2 are this process
+    # and thread. A rejected value may name an unrelated handle, so never close it.
     process_handle = response.get("process_handle")
-    if process_handle is not None:
-        if (
-            isinstance(process_handle, bool)
-            or not isinstance(process_handle, int)
-            or not (0 < process_handle <= _MAX_SANE_HANDLE)
-        ):
-            raise SandboxError(
-                message=f"{EXE_NAME} reported an invalid process_handle: {process_handle!r}",
-                stage=SandboxStage.PROCESS_CREATE,
-                suggestions=[],
-            )
+    if process_handle is not None and (
+        isinstance(process_handle, bool)
+        or not isinstance(process_handle, int)
+        or not (0 < process_handle <= _MAX_SANE_HANDLE)
+        or process_handle & 0xFFFFFFFF in (0, 0xFFFFFFFF, 0xFFFFFFFE)
+        or ctypes.windll.kernel32.GetProcessId(process_handle) != pid
+    ):
+        raise SandboxError(
+            message=f"{EXE_NAME} reported an invalid process_handle for pid {pid}: {process_handle!r}",
+            stage=SandboxStage.PROCESS_CREATE,
+            suggestions=[],
+        )
 
     return pid
 
@@ -571,8 +569,11 @@ def _start_background_threads(
     handle: SandboxHandle,
     proc: subprocess.Popen,
     response: dict,
+    log_token: str,
 ) -> None:
-    threading.Thread(target=_drain_stderr, args=(proc,), daemon=True).start()
+    threading.Thread(
+        target=_log_stderr, args=(proc.stderr, log_token, logging.DEBUG), daemon=True
+    ).start()
 
     loop = asyncio.new_event_loop()
 
@@ -592,23 +593,25 @@ def _start_background_threads(
 
 
 def launch(config: SandboxConfig) -> SandboxHandle:
-    """Start *config*'s target confined and return once it is running.
+    """Create *config*'s target confined and return as the host starts it.
 
     - Synchronous, with or without a running event loop.
-    - Raises SandboxError if anything fails before the target starts.
+    - Raises SandboxError if anything fails before the host reports the target
+      started. A later host failure fires ERROR and is repeated in EXITED.
     """
     _validate(config)
 
+    log_token = secrets.token_hex(16)
     proc = _spawn_host(_exe())
 
     handle: SandboxHandle | None = None
     success = False
     try:
-        _write_handshake(proc, config)
+        _write_handshake(proc, config, log_token)
         response = _read_handshake_response(proc, config.handshake_timeout_seconds)
         pid = _validate_handshake_response(response)
         handle = _build_sandbox_handle(config, response, pid, proc)
-        _start_background_threads(handle, proc, response)
+        _start_background_threads(handle, proc, response, log_token)
 
         success = True
         return handle
@@ -616,9 +619,7 @@ def launch(config: SandboxConfig) -> SandboxHandle:
         if not success:
             if handle is not None:
                 handle._close_process_handle()
-            stderr_text = _kill_and_drain(proc)
-            if stderr_text:
-                logger.error("%s stderr: %s", EXE_NAME, stderr_text)
+            _log_stderr(io.BytesIO(_kill_and_drain(proc)), log_token, logging.ERROR)
 
 
 def reset_container(moniker: str, broker_files: list[BrokerFile] | None = None) -> None:
@@ -726,14 +727,9 @@ def revoke_grants(moniker: str, broker_files: list[BrokerFile]) -> int:
     if proc.returncode != 0:
         response = _parse_error_response(proc.stdout)
         if response is not None and response.get("stage") == "error":
-            error_stage_raw = str(response.get("error_stage", "DACL_REVOKE")).upper()
-            try:
-                error_stage = SandboxStage[error_stage_raw]
-            except KeyError:
-                error_stage = SandboxStage.DACL_REVOKE
             raise SandboxError(
                 message=response.get("error", f"revoke_grants failed for '{moniker}'"),
-                stage=error_stage,
+                stage=_error_stage(response, SandboxStage.DACL_REVOKE),
                 suggestions=response.get("suggestions", []),
             )
 
