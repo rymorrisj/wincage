@@ -51,7 +51,7 @@ pip install wincage
 
 The wheel ships `sandbox_host.exe`, the checker's GPU probe binaries and DLLs
 (`test_sdl2_d3d11.exe`, `test_sdl2_opengl.exe`, `SDL2.dll`,
-`libwinpthread-1.dll`), the `scripts/*.ps1` diagnostics, and the DLL license texts in `wincage/licenses/` (see [License](#license)). No
+`libwinpthread-1.dll`), the `scripts/*.ps1` diagnostics, and the third-party license texts in `wincage/licenses/` (see [License](#license)). No
 MSYS2, no GCC, nothing beyond Python is needed if you just need wincage as is.
 
 The wheel is tagged `py3-none-win_amd64`, so it installs on any Python 3.10 or later on 64-bit x64 Windows.
@@ -126,7 +126,7 @@ config = wincage.SandboxConfig(
     skip_cpu_limit=False,          # True skips the CPU rate limit entirely; memory_limit_mb still applies
     memory_limit_mb=512,
     breakaway=False,                # True starts the target outside the caller's job; a denied job assignment retries this way regardless
-    should_revert_grants=False,     # True revokes the broker_files grants just before CLEANED_UP
+    should_revert_grants=False,     # True revokes broker_files grants before CLEANED_UP, or before a failed launch() raises
     capture_target_stdout=False,    # True collects the target's stdout and stderr in handle.target_output
     handshake_timeout_seconds=15.0, # default; how long launch() waits for the target to start
 )
@@ -140,6 +140,10 @@ await handle.terminate()  # kills the target, resolves when CLEANED_UP fires
 
 wincage.reset_container("myapp.worker")  # delete a container profile later
 ```
+
+A revoke removes every ACE for that moniker on those paths, so it also cuts off another target
+running under the same moniker. With `should_revert_grants=True`, this applies when a target exits
+and when a `launch()` fails.
 
 `revoke_grants()` reverses a prior grant. It's an independent, stateless call:
 pass it the same `broker_files` list you originally granted with, whenever
@@ -172,7 +176,8 @@ revoked = wincage.revoke_grants(
 `handshake_timeout_seconds` must be positive and finite:
 
 - The `broker_files` grant walk counts against it, so raise it for large trees. On timeout the host is killed.
-- A `launch()` that raises leaves any ACEs already granted in place, even with `should_revert_grants=True`. Remove them with `revoke_grants()`, which has its own fixed 30 second timeout.
+- With `should_revert_grants=True`, a `launch()` that raises first revokes the `broker_files` grants. This can delay the error by up to 30 seconds. A failed revoke is logged, not raised.
+- Without it, grants already made stay. Remove them with `revoke_grants()`, which has its own fixed 30 second timeout.
 
 `capture_target_stdout` sets the target's stdio. stdin is empty in both modes (immediate end of file), so a target that needs input gets nothing.
 
@@ -213,6 +218,10 @@ for r in run_checks(include_gpu_checks=True):
 `run_checks()` always runs `run_baseline_checks()` first. `run_gpu_checks()` only follows if
 `include_gpu_checks=True` (default `False`) and no baseline result is a `FAIL`. Call
 `run_gpu_checks()` directly if you want the GPU/UI probes. Each returns `list[CheckResult]` with `status` one of `PASS`, `FAIL`, `SKIP`, or `UNCONFIRMED`. `SKIP` means a probe binary is missing, older than its source, or disabled, or that a failed launch left the job limits untested.
+
+`run_gpu_checks()` revokes its grants on `wincage/checker/src` for every probe, including disabled,
+unbuilt and stale ones, so a skipped probe keeps no grant from an interrupted run with the same
+`moniker_prefix`. `run_checks(include_gpu_checks=True)` does the same when the baseline fails.
 
 These functions report a failed check as a `CheckResult` instead of raising. A probe that runs past 30 seconds is killed and reported as `FAIL` with a timeout message. They block until finished and work with or without a running event loop. From async code, use `await asyncio.to_thread(run_checks)` so the loop is not blocked.
 
@@ -331,7 +340,7 @@ Any other mode string is rejected by `launch()` with a `SandboxError` at `CONFIG
 |---|---|
 | `run_checks(moniker_prefix=..., affects=..., include_gpu_checks=False)` | Runs `run_baseline_checks()`, then `run_gpu_checks()` too if `include_gpu_checks=True` and the baseline didn't `FAIL`. Blocks. Never raises for a per-check failure. |
 | `run_baseline_checks(moniker_prefix=...)` | Runs the OS version, AppContainer, Job Object, and launch/terminate baseline checks. No GPU/windowing dependency. Never raises for a per-check failure. |
-| `run_gpu_checks(moniker_prefix=..., affects=...)` | Runs the D3D11 and OpenGL capability probes and reports `qt_qpa` as `SKIP`. Never raises for a per-probe failure. |
+| `run_gpu_checks(moniker_prefix=..., affects=...)` | Runs the D3D11 and OpenGL capability probes and reports `qt_qpa` as `SKIP`. Revokes every probe's grants, skipped ones included. Never raises for a per-probe failure. |
 | `CheckResult` | `name`, `status`, `message`, `affects`. |
 | `CheckStatus` | `PASS`, `FAIL`, `SKIP`, `UNCONFIRMED`. |
 | `DEFAULT_MONIKER_PREFIX` | Default AppContainer moniker prefix used when `moniker_prefix` isn't passed. |
@@ -352,7 +361,7 @@ wincage/                  # sandbox core
 ├── build.sh              # builds sandbox_host.exe
 ├── src/                  # sandbox_host.exe C++ source
 ├── scripts/              # runtime diagnostic PowerShell scripts
-├── licenses/             # license texts for the shipped DLLs
+├── licenses/             # third-party license texts for the shipped binaries
 ├── tests/                # regression test suite (run_tests.py)
 └── checker/              # nested diagnostic subpackage
     ├── __init__.py       # public exports
@@ -380,8 +389,8 @@ This repo has several separate things that look like "tests":
 
 ## Known limitations
 
-- **DACL grants persist on the path.** `mode="grant"`/`"secure"` modify the filesystem ACL and don't revert on exit. `grant` also propagates its ACE across the existing tree. Broker only what's needed, and prefer `secure`/`inherit` over `grant` for a single file. Set `should_revert_grants=True` on `SandboxConfig` to have grants revoked automatically at cleanup, call `revoke_grants(moniker, broker_files)` yourself with the same list you granted with, or pass that same list to `reset_container(moniker, broker_files)` since deleting the profile alone doesn't revoke its ACEs either.
-- **A crash mid-grant can leave a stray marker file.** `grant_directory`/`revoke_directory` write a `:wincage.pending` marker before it starts and removes it when done. If the process is killed partway the marker is left behind. It's harmless, the only effect is that the next grant or revoke on that folder redoes the full check instead of trusting the previous one.
+- **DACL grants persist on the path.** `mode="grant"`/`"secure"` modify the filesystem ACL and don't revert on exit. `grant` also propagates its ACE across the existing tree. Broker only what's needed, and prefer `secure`/`inherit` over `grant` for a single file. Set `should_revert_grants=True` on `SandboxConfig` to have grants revoked automatically at cleanup and when `launch()` fails, call `revoke_grants(moniker, broker_files)` yourself with the same list you granted with, or pass that same list to `reset_container(moniker, broker_files)` since deleting the profile alone doesn't revoke its ACEs either.
+- **A crash mid-grant can leave a marker behind.** `grant_directory`/`revoke_directory` write an empty `:wincage.pending` marker on the folder before walking its tree, and remove it when the walk succeeds. While it is there, the next grant or revoke on that folder walks the whole tree again. It records no moniker, so it cannot list or recover grants. If Python is killed, or the host is killed and `should_revert_grants` is off, call `revoke_grants()` with the same `broker_files`. A completed walk for a different moniker on the same folder also clears the marker, so the interrupted moniker's leftover entries on child files can be missed.
 - **That marker doesn't work on FAT32/exFAT drives.** It relies on an NTFS/ReFS-only feature. On FAT32 or exFAT, the marker silently fails to write, so a crash mid-grant won't be detected or corrected automatically. NTFS/ReFS are the filesystems Windows uses for its main C drive
 - **`broker_files` paths are capped at MAX_PATH (260 characters).** Grant/secure/inherit all reach the file through the plain Win32 file APIs, no `\\?\` long-path prefix. A longer path fails the grant outright.
 - **Low level device I/O does not work under AppContainer.** AppContainer blocks `DeviceIoControl` by default, and wincage doesn't currently do the extra work needed to allow it. Use `launch_suspended()`/`run_under_job()`, the native path, instead for these processes.
@@ -411,13 +420,14 @@ Read this before relying on `wincage` as a hard security control layer
 
 Open an issue for bugs or platform-compatibility gaps. Changes to the AppContainer/Job Object provisioning code (`sandbox_host.exe`, `src/`) should include the reasoning behind any new native Win32 call.
 
-I will support this package for a time but my primary focus is [Peach 1UP](https://github.com/rymorrisj/peach_1up). Would love any help or consideration others would like to give if they find this useful. 
+I will support this package for a time. Would love any help or consideration others would like to give if they find this useful.
 
 ## License
 
 MIT covers wincage's own code. See [LICENSE](LICENSE).
 
-The wheel and sdist ship `wincage/licenses/` for the third-party DLLs:
+The wheel and sdist ship every file in `wincage/licenses/`, for the third-party code in the shipped binaries:
 
 - `SDL2-LICENSE.txt` covers `SDL2.dll`.
 - `libwinpthread-COPYING.txt` covers `libwinpthread-1.dll`.
+- `MinGW-w64-runtime-COPYING.txt` covers the MinGW-w64 runtime code linked into the shipped exes.
