@@ -354,16 +354,16 @@ async def _watch_event(
     _fire_event(SandboxEvent.CLEANED_UP, SandboxStage.CLEANUP, error, rc)
 
 
-def _revert_grants_if_configured(handle: SandboxHandle) -> None:
-    """Never raises: that would skip CLEANED_UP and hang terminate()."""
-    if not (handle.should_revert_grants and handle.broker_files):
+def _revert_grants_if_configured(source: SandboxHandle | SandboxConfig) -> None:
+    """Never raises: that would hang terminate(), or mask the error launch() is raising."""
+    if not (source.should_revert_grants and source.broker_files):
         return
     try:
-        revoke_grants(handle.moniker, handle.broker_files)
+        revoke_grants(source.moniker, source.broker_files)
     except Exception:
         logger.error(
             "revoke_grants failed during cleanup for moniker=%s",
-            handle.moniker,
+            source.moniker,
             exc_info=True,
         )
 
@@ -598,6 +598,8 @@ def launch(config: SandboxConfig) -> SandboxHandle:
     - Synchronous, with or without a running event loop.
     - Raises SandboxError if anything fails before the host reports the target
       started. A later host failure fires ERROR and is repeated in EXITED.
+    - With should_revert_grants, revokes broker_files grants before that raise,
+      which can delay it by up to 30 seconds. A failed revoke is only logged.
     """
     _validate(config)
 
@@ -620,6 +622,8 @@ def launch(config: SandboxConfig) -> SandboxHandle:
             if handle is not None:
                 handle._close_process_handle()
             _log_stderr(io.BytesIO(_kill_and_drain(proc)), log_token, logging.ERROR)
+            # Only after the host is dead, or its grant walk could add ACEs back.
+            _revert_grants_if_configured(config)
 
 
 def reset_container(moniker: str, broker_files: list[BrokerFile] | None = None) -> None:
@@ -684,6 +688,18 @@ def revoke_grants(moniker: str, broker_files: list[BrokerFile]) -> int:
     - mode="inherit" entries never touched a DACL and are skipped.
     - Independent of the container profile and of any running process.
     """
+    checked, revoked = _run_revoke(moniker, broker_files)
+    if checked > 0 and revoked == 0:
+        logger.warning(
+            "revoke_grants for moniker '%s' matched no ACEs on any broker_files "
+            "entry; the moniker may be mistyped or the grant already revoked",
+            moniker,
+        )
+    return revoked
+
+
+def _run_revoke(moniker: str, broker_files: list[BrokerFile]) -> tuple[int, int]:
+    """Return how many entries were checked and how many carried an ACE."""
     if not moniker:
         raise SandboxError(
             message="moniker must not be empty",
@@ -741,11 +757,4 @@ def revoke_grants(moniker: str, broker_files: list[BrokerFile]) -> int:
         )
 
     counts = _parse_error_response(proc.stdout) or {}
-    revoked = counts.get("revoked_count", 0)
-    if counts.get("checked_count", 0) > 0 and revoked == 0:
-        logger.warning(
-            "revoke_grants for moniker '%s' matched no ACEs on any broker_files "
-            "entry; the moniker may be mistyped or the grant already revoked",
-            moniker,
-        )
-    return revoked
+    return counts.get("checked_count", 0), counts.get("revoked_count", 0)

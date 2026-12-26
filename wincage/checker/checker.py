@@ -6,7 +6,7 @@ import logging
 import subprocess
 import sys
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 from ..sandbox import (
@@ -15,9 +15,9 @@ from ..sandbox import (
     SandboxEvent,
     SandboxHandle,
     SandboxStage,
+    _run_revoke,
     launch,
     reset_container,
-    revoke_grants,
 )
 from ..sandbox_config import BrokerFile
 from .results import CheckResult, CheckStatus
@@ -157,13 +157,29 @@ def _stop_host(handle: SandboxHandle) -> None:
         logger.warning("sandbox host for '%s' did not exit after being killed", handle.moniker)
 
 
+def _src_grant() -> list[BrokerFile]:
+    # Probes load DLLs from their own directory and some list it, which "r" cannot.
+    return [BrokerFile(path=str(_SRC), access="rx", mode="grant")]
+
+
+def _revoke(moniker: str, broker_files: list[BrokerFile]) -> None:
+    """revoke_grants() that never raises and does not warn when nothing matched."""
+    try:
+        _run_revoke(moniker, broker_files)
+    except Exception as exc:
+        logger.warning("could not revoke grants for '%s': %s", moniker, exc)
+
+
+def _revoke_leftovers(moniker_prefix: str, names: Iterable[str]) -> None:
+    """Revoke what an earlier, interrupted run granted to probes this run did not launch."""
+    for name in names:
+        _revoke(f"{moniker_prefix}.{name}", _src_grant())
+
+
 def _clean_up_container(moniker: str, broker_files: list[BrokerFile]) -> None:
     """Revoke grants, then delete the profile. Never raises; one failing does not skip the other."""
     if broker_files:
-        try:
-            revoke_grants(moniker, broker_files)
-        except Exception as exc:
-            logger.warning("could not revoke grants for '%s': %s", moniker, exc)
+        _revoke(moniker, broker_files)
     try:
         reset_container(moniker)
     except Exception as exc:
@@ -230,10 +246,7 @@ def _run_one(
     config = SandboxConfig(
         moniker=f"{moniker_prefix}.{name}",
         exe_path=str(exe),
-        # Probes load DLLs from their own directory and some list it, which "r" cannot.
-        broker_files=[
-            BrokerFile(path=str(_SRC), access="rx", mode="grant"),
-        ],
+        broker_files=_src_grant(),
         cpu_max_rate=50,
         cpu_min_rate=5,
     )
@@ -261,6 +274,7 @@ def run_gpu_checks(
     - Never raises for a probe failure.
     - Blocks until every probe finishes; from async code use asyncio.to_thread().
     - The D3D11 probe briefly shows a window.
+    - Revokes grants an interrupted earlier run left for a probe skipped here.
 
     Args:
         moniker_prefix: namespaces the per-user AppContainer
@@ -291,6 +305,8 @@ def run_gpu_checks(
                 moniker_prefix,
             )
         )
+    # SKIP always means the probe was not launched, so _run_one() revoked nothing.
+    _revoke_leftovers(moniker_prefix, [r.name for r in results if r.status == CheckStatus.SKIP])
     return results
 
 
@@ -450,8 +466,10 @@ def run_checks(
     """
     baseline_results = run_baseline_checks(moniker_prefix)
 
-    baseline_failed = any(r.status == CheckStatus.FAIL for r in baseline_results)
-    if baseline_failed or not include_gpu_checks:
+    if not include_gpu_checks:
+        return baseline_results
+    if any(r.status == CheckStatus.FAIL for r in baseline_results):
+        _revoke_leftovers(moniker_prefix, [name for name, _, _ in _CHECKS])
         return baseline_results
 
     return baseline_results + run_gpu_checks(moniker_prefix, affects)
