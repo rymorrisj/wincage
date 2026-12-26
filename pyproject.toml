@@ -9,7 +9,7 @@ version = "0.2.0"
 description = "Windows AppContainer + Job Object process sandbox, driven by a separate C++ helper process for crash-fault containment, plus a diagnostic capability-probe package."
 readme = "README.md"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "wincage/licenses/*"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
