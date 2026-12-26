@@ -22,8 +22,9 @@ import tempfile
 from pathlib import Path
 
 import wincage
+from helpers import removed_profile, unique_moniker
 
-MONIKER = "wincage.test.reparse_exclusion"
+MONIKER = unique_moniker("wincage.test.reparse_exclusion")
 
 
 def sid_present_in_acl(path: str) -> bool:
@@ -118,4 +119,6 @@ async def run_check(root: Path) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    with removed_profile(MONIKER):
+        code = asyncio.run(main())
+    sys.exit(code)

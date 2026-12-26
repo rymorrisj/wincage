@@ -10,26 +10,32 @@ Run from the repo root after `pip install -e .`:
 """
 
 import asyncio
-import logging
+import ctypes
 import os
 import subprocess
 import sys
 import time
 
 import wincage
+from helpers import (
+    ALL_HELD,
+    CHUNK_MB,
+    CHUNKS,
+    LIMIT_MB,
+    PAST_CEILING,
+    PS,
+    memory_verdict,
+    memory_workload,
+    open_for_peak,
+    peak_commit_mb,
+    removed_profile,
+    unique_moniker,
+)
 
 
-class _CaptureHandler(logging.Handler):
-    """Collects wincage.sandbox log records, including the target's stderr at DEBUG."""
-
-    def __init__(self):
-        super().__init__(level=logging.DEBUG)
-        self.records: list[str] = []
-
-    def emit(self, record: logging.LogRecord) -> None:
-        self.records.append(self.format(record))
-
-PS = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+CPU_MONIKER = unique_moniker("wincage.test.cpu_cap")
+MEMORY_MONIKER = unique_moniker("wincage.test.memory_cap")
+KILL_MONIKER = unique_moniker("wincage.test.kill_on_close")
 
 
 def get_cpu_ticks(pid: int) -> int | None:
@@ -104,7 +110,7 @@ async def test_cpu_cap() -> bool:
     print("attempt exceeding the cap, capped at cpu_max_rate=20...")
 
     config = wincage.SandboxConfig(
-        moniker="wincage.test.cpu_cap",
+        moniker=CPU_MONIKER,
         exe_path=PS,
         args=["-NoProfile", "-Command",
               # Not Add-Type: it spawns a compiler and writes temp files,
@@ -153,86 +159,65 @@ async def test_cpu_cap() -> bool:
     return passed
 
 
-async def test_memory_cap() -> bool:
-    print("\n==== Memory cap test ====")
-    print("Launching a process that allocates 20x50MB, ALL held rooted")
-    print("simultaneously in one array (no GC reclaim between iterations),")
-    print("capped at memory_limit_mb=100 (should die once total committed")
-    print("memory crosses ~100MB, well before all 20 chunks are held).")
-
+async def run_memory_workload(limit_mb: int | None) -> tuple[str, int | None, float]:
+    """Run the workload under limit_mb. Return its output, exit code and peak MB."""
     config = wincage.SandboxConfig(
-        moniker="wincage.test.memory_cap",
+        moniker=MEMORY_MONIKER,
         exe_path=PS,
+        # No temp file is writable in the AppContainer, so progress goes to stdout.
         args=["-NoProfile", "-Command",
-              # Every chunk stays rooted, so GC cannot hold committed memory
-              # under the cap.
-              "$ErrorActionPreference = 'Stop'; "
-              "$held = New-Object 'byte[][]' 20; "
-              "for ($i=0; $i -lt 20; $i++) { "
-              "$held[$i] = New-Object byte[] (50MB); "
-              "for ($j=0; $j -lt $held[$i].Length; $j += 4096) { $held[$i][$j] = 1 }; "
-              "Start-Sleep -Milliseconds 300 } "
-              "Write-Output 'completed all allocations'"],
+              memory_workload(lambda word: f"[Console]::Out.Write('{word} ')")],
         cpu_max_rate=80,
         cpu_min_rate=5,
-        memory_limit_mb=100,
+        memory_limit_mb=limit_mb,
+        capture_target_stdout=True,
     )
 
-    exited_payload = {}
-
-    def on_exited(payload):
-        exited_payload["payload"] = payload
-
-    capture_handler = _CaptureHandler()
-    sandbox_logger = logging.getLogger("wincage.sandbox")
-    prior_level = sandbox_logger.level
-    sandbox_logger.addHandler(capture_handler)
-    sandbox_logger.setLevel(logging.DEBUG)
-
+    exited = {}
+    handle, _, done = await launch_tracked(config)
+    peak_handle = None
     try:
-        t0 = time.monotonic()
-        handle, pid_box, done = await launch_tracked(config)
-        handle.on(wincage.SandboxEvent.EXITED, on_exited)
-
+        handle.on(wincage.SandboxEvent.EXITED, lambda p: exited.update(code=p.exit_code))
+        # The host's job is unnamed and unreachable, so the peak is read per process.
+        peak_handle = open_for_peak(handle.pid)
         try:
-            await asyncio.wait_for(done.wait(), timeout=15)
+            await asyncio.wait_for(done.wait(), timeout=40)
+            exit_code = exited.get("code")
         except asyncio.TimeoutError:
-            print("    FAIL: never completed, cleaning up.")
-            await handle.terminate()
-            return False
-
-        elapsed = time.monotonic() - t0
+            exit_code = -1
+        peak_mb = peak_commit_mb(peak_handle)
     finally:
-        sandbox_logger.removeHandler(capture_handler)
-        sandbox_logger.setLevel(prior_level)
+        # Returns at once if CLEANED_UP already fired.
+        await handle.terminate()
+        if peak_handle:
+            ctypes.windll.kernel32.CloseHandle(peak_handle)
 
-    print(f"    Time to CLEANED_UP: {elapsed:.2f}s (unconstrained would be ~6s)")
+    return handle.target_output or "", exit_code, peak_mb
 
-    exited = exited_payload.get("payload")
-    if exited is not None:
-        print(f"    EXITED payload: exit_code={exited.exit_code!r} error={exited.error!r} stage={exited.stage!r}")
-    else:
-        print("    EXITED payload: never observed (handle may have gone straight to CLEANED_UP).")
 
-    print("    wincage.sandbox log captured during this test. With capture off, the")
-    print("    target's stderr is logged at DEBUG as 'target stderr' lines and its")
-    print("    stdout is discarded:")
-    if capture_handler.records:
-        for line in capture_handler.records:
-            print(f"      {line}")
-    else:
-        print("      (none)")
+async def test_memory_cap() -> bool:
+    print("\n==== Memory cap test ====")
+    print(f"Holding up to {CHUNKS} chunks of {CHUNK_MB} MB under memory_limit_mb={LIMIT_MB},")
+    print("then the same workload uncapped as a control.")
 
-    stderr_text = "\n".join(capture_handler.records)
-    oom_seen = "OutOfMemoryException" in stderr_text
-    exit_code = exited.exit_code if exited is not None else None
-    passed = bool(exit_code) and oom_seen
+    output, exit_code, peak_mb = await run_memory_workload(LIMIT_MB)
+    failures = memory_verdict(output, exit_code, peak_mb, LIMIT_MB)
+    if failures:
+        print(f"    Captured output, last 2000 characters: {output[-2000:]!r}")
 
-    if passed:
-        print(f"    PASS: exit_code={exit_code!r} and OutOfMemoryException present in captured stderr, cap is active")
-    else:
-        print(f"    FAIL: no evidence the cap was hit (exit_code={exit_code!r}, OutOfMemoryException seen={oom_seen})")
-    return passed
+    print("    Uncapped control, which the same verdict must reject:")
+    control = memory_verdict(*await run_memory_workload(None), LIMIT_MB)
+    if not {ALL_HELD, PAST_CEILING} <= set(control):
+        failures.append(
+            "the uncapped control was not rejected for holding every chunk "
+            f"above the cap, got: {control}"
+        )
+
+    if failures:
+        print(f"    FAIL: {'; '.join(failures)}.")
+        return False
+    print("    PASS: the memory limit was enforced in the AppContainer.")
+    return True
 
 
 async def test_kill_on_close() -> bool:
@@ -240,7 +225,7 @@ async def test_kill_on_close() -> bool:
     print("Launching a 30-second sleep, then calling terminate() early...")
 
     config = wincage.SandboxConfig(
-        moniker="wincage.test.kill_on_close",
+        moniker=KILL_MONIKER,
         exe_path=PS,
         args=["-NoProfile", "-Command", "Start-Sleep -Seconds 30"],
         cpu_max_rate=80,
@@ -279,9 +264,12 @@ async def test_kill_on_close() -> bool:
 
 async def main() -> int:
     results = {}
-    results["cpu_cap"] = await test_cpu_cap()
-    results["memory_cap"] = await test_memory_cap()
-    results["kill_on_close"] = await test_kill_on_close()
+    with removed_profile(CPU_MONIKER):
+        results["cpu_cap"] = await test_cpu_cap()
+    with removed_profile(MEMORY_MONIKER):
+        results["memory_cap"] = await test_memory_cap()
+    with removed_profile(KILL_MONIKER):
+        results["kill_on_close"] = await test_kill_on_close()
 
     print("\n---- Summary ----")
     for name, ok in results.items():

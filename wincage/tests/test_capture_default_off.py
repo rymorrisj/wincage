@@ -10,9 +10,10 @@ import asyncio
 import sys
 
 import wincage
+from helpers import removed_profile, unique_moniker
 
 PS = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
-MONIKER = "wincage.test.capture_default_off"
+MONIKER = unique_moniker("wincage.test.capture_default_off")
 
 
 async def main() -> int:
@@ -40,6 +41,7 @@ async def main() -> int:
 
     if handle.capture_target_stdout is not False:
         print(f"FAIL: handle.capture_target_stdout is {handle.capture_target_stdout!r}, expected False")
+        await handle.terminate()
         return 1
 
     handle.on(wincage.SandboxEvent.EXITED, on_exited)
@@ -72,4 +74,6 @@ async def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    with removed_profile(MONIKER):
+        code = asyncio.run(main())
+    sys.exit(code)

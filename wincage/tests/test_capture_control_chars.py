@@ -12,9 +12,10 @@ import logging
 import sys
 
 import wincage
+from helpers import removed_profile, unique_moniker
 
 PS = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
-MONIKER = "wincage.test.capture_control_chars"
+MONIKER = unique_moniker("wincage.test.capture_control_chars")
 EXPECTED_TEXT = "BEFORE\x02AFTER"
 
 
@@ -86,4 +87,6 @@ async def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    with removed_profile(MONIKER):
+        code = asyncio.run(main())
+    sys.exit(code)

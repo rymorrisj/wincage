@@ -11,9 +11,10 @@ import asyncio
 import sys
 
 import wincage
+from helpers import removed_profile, unique_moniker
 
 PS = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
-MONIKER = "wincage.test.capture_basic"
+MONIKER = unique_moniker("wincage.test.capture_basic")
 
 # [Console]::Out.Write (not Write-Output/WriteLine) so no trailing newline is added
 EXPECTED_TEXT = "WINCAGE_CAPTURE_BASIC_MARKER_9f3a1c"
@@ -55,4 +56,6 @@ async def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    with removed_profile(MONIKER):
+        code = asyncio.run(main())
+    sys.exit(code)
