@@ -112,6 +112,8 @@ _MAX_SANE_HANDLE = 0xFFFFFFFFFFFFFFFF
 # The documented CreateAppContainerProfile name limits.
 _MONIKER_PATTERN = re.compile(r"[-_. A-Za-z0-9]{1,64}")
 
+_REVOKE_TIMEOUT_SECONDS = 30
+
 
 def _validate(config: SandboxConfig) -> None:
     errors: list[str] = []
@@ -725,7 +727,7 @@ def _run_revoke(moniker: str, broker_files: list[BrokerFile]) -> tuple[int, int]
             [str(_exe()), "--revoke", moniker],
             input=stdin_data,
             capture_output=True,
-            timeout=30,
+            timeout=_REVOKE_TIMEOUT_SECONDS,
         )
     except subprocess.TimeoutExpired:
         raise SandboxError(

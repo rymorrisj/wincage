@@ -35,10 +35,14 @@ from .win32_types import (
 from . import sandbox as _sandbox
 from .sandbox_config import SandboxConfig
 from .sandbox_error import SandboxError
+from .sandbox_event import SandboxStage
 from .sandbox_process import SandboxProcess
 from .job import WindowsJobObject
 
 logger = logging.getLogger(__name__)
+
+# A host's cleanup can include one full revoke. The rest is margin.
+_CLEANUP_TIMEOUT_SECONDS = _sandbox._REVOKE_TIMEOUT_SECONDS + 15
 
 
 def _launch_native(
@@ -202,6 +206,9 @@ def run_under_job(
 
     On Job Object assignment failure, *process* is terminated and the
     launch is aborted; there is no unsandboxed fallback.
+
+    The breakaway retry first waits for a container target's cleanup, up to
+    45 seconds, and raises SandboxError at stage CLEANUP if it does not finish.
     """
     container_enabled = sandbox_config is not None
 
@@ -257,15 +264,13 @@ def run_under_job(
         _needs_breakaway_retry = True
 
     if _needs_breakaway_retry:
+        cleaned_up = True
         if process.sandbox_handle is not None:
             stub = process.sandbox_handle
             try:
-                if not stub._terminate_blocking(timeout=5.0):
-                    logger.error(
-                        "sandbox_host stub did not clean up within timeout for pid=%s "
-                        "during breakaway retry teardown", process.pid,
-                    )
+                cleaned_up = stub._terminate_blocking(timeout=_CLEANUP_TIMEOUT_SECONDS)
             except Exception as exc:
+                cleaned_up = False
                 logger.error(
                     "stub termination failed for pid=%s during breakaway retry teardown: %s",
                     process.pid, exc,
@@ -278,6 +283,13 @@ def run_under_job(
         except Exception as exc:
             logger.error("kill failed for pid=%s during breakaway retry teardown: %s", process.pid, exc)
         try:
+            if not cleaned_up:
+                # The relaunch shares the moniker, so a late revoke would strip its grants.
+                raise SandboxError(
+                    f"Breakaway retry abandoned for {executable_path}: cleanup of the "
+                    f"first target (pid {process.pid}) did not finish",
+                    SandboxStage.CLEANUP,
+                )
             process = launch_suspended(
                 executable_path, args,
                 base_flags | _CREATE_BREAKAWAY_FROM_JOB,
