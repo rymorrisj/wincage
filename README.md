@@ -12,7 +12,7 @@ Windows process sandboxing. Runs an executable inside an AppContainer with a Job
 
 | Package | Purpose |
 |---|---|
-| `wincage` | Core sandbox. `launch(config)` provisions a per-moniker AppContainer, grants `broker_files` access, starts the target suspended under a Job Object, resumes it, returns a `SandboxHandle` with event callbacks (`STARTED`/`EXITED`/`ERROR`/`CLEANED_UP`). `reset_container(moniker)` deletes a provisioned profile. `revoke_grants(moniker, broker_files)` reverses a prior grant. No GPU or windowing dependency. |
+| `wincage` | Core sandbox. `launch(config)` provisions a per-moniker AppContainer, grants `broker_files` access, starts the target suspended under a Job Object, and returns a `SandboxHandle` as the host resumes it, with event callbacks (`STARTED`/`EXITED`/`ERROR`/`CLEANED_UP`). `reset_container(moniker)` deletes a provisioned profile. `revoke_grants(moniker, broker_files)` reverses a prior grant. No GPU or windowing dependency. |
 | `wincage.checker` | Nested diagnostic subpackage, experimental: a failure cannot yet tell AppContainer blocking from an incapable machine. `run_baseline_checks()` confirms core confinement (AppContainer, Job Object limits, launch/terminate, OS version) works on the host. `run_gpu_checks()` runs disposable D3D11 and OpenGL probes inside a throwaway AppContainer, only relevant if your own workload does GPU rendering or opens windows. `run_checks()` always runs the baseline first, then the GPU probes too if `include_gpu_checks=True`. Launches its probes through `wincage.launch()` itself, so it ships nested rather than standalone. |
 
 ## Requirements
@@ -51,7 +51,7 @@ pip install wincage
 
 The wheel ships `sandbox_host.exe`, the checker's GPU probe binaries and DLLs
 (`test_sdl2_d3d11.exe`, `test_sdl2_opengl.exe`, `SDL2.dll`,
-`libwinpthread-1.dll`), and the `scripts/*.ps1` diagnostics. No
+`libwinpthread-1.dll`), the `scripts/*.ps1` diagnostics, and the DLL license texts in `wincage/licenses/` (see [License](#license)). No
 MSYS2, no GCC, nothing beyond Python is needed if you just need wincage as is.
 
 The wheel is tagged `py3-none-win_amd64`, so it installs on any Python 3.10 or later on 64-bit x64 Windows.
@@ -160,7 +160,12 @@ revoked = wincage.revoke_grants(
 )
 ```
 
-`launch()` returns a `SandboxHandle` once the child process starts. `STARTED` has already happened by the time you get the handle back, so registering a `STARTED` callback replays it immediately and synchronously. `EXITED`, `ERROR`, and `CLEANED_UP` fire later on a background thread, so callbacks must be thread-safe. They are not replayed: a callback registered after the event has fired is never called.
+`launch()` returns a `SandboxHandle` once the target is created and about to run.
+
+- `STARTED` has already happened by then, so registering a `STARTED` callback replays it immediately and synchronously.
+- `EXITED`, `ERROR`, and `CLEANED_UP` fire later on a background thread, so callbacks must be thread-safe. They are not replayed: a callback registered after the event has fired is never called.
+- A host failure after the target is reported started fires `ERROR`. Its text is repeated in the `EXITED` payload's `error`.
+- `launch()` accepts only a started response from the host. A reported process handle must belong to the reported pid. Otherwise `launch()` raises `SandboxError` and leaves that handle untouched.
 
 `launch()` is synchronous and does not need an event loop. `terminate()` is a coroutine and does.
 
@@ -169,11 +174,21 @@ revoked = wincage.revoke_grants(
 - The `broker_files` grant walk counts against it, so raise it for large trees. On timeout the host is killed.
 - A `launch()` that raises leaves any ACEs already granted in place, even with `should_revert_grants=True`. Remove them with `revoke_grants()`, which has its own fixed 30 second timeout.
 
-The target's output is not delivered to you unless `capture_target_stdout=True`, which collects stdout and stderr together in `handle.target_output`, filled in just before `EXITED` fires.
+`capture_target_stdout` sets the target's stdio. stdin is empty in both modes (immediate end of file), so a target that needs input gets nothing.
 
+With capture off, the default:
+
+- stdout is discarded.
+- stderr is logged at DEBUG on the `wincage.sandbox` logger.
+- Each logged line is labelled `target stderr` and escaped, so it cannot pass for a host log line.
+- Each line is capped at 4096 bytes. A longer line is cut and marked `[truncated]`.
+
+With `capture_target_stdout=True`:
+
+- stdout and stderr are collected together in `handle.target_output`, filled in just before `EXITED` fires.
 - The output is held in memory without a size limit.
 - `target_output` stays `None` if the output is not valid UTF-8.
-- A grandchild that keeps the target's stdout open delays `EXITED` until it exits.
+- A grandchild that keeps the target's stdout or stderr open delays `EXITED` until it exits.
 
 Run the baseline checker to confirm core confinement works on this host, no GPU/UI probes involved:
 
@@ -283,7 +298,7 @@ WARNING: [same caveat as above]
 | `SandboxError` | Raised by `launch()`/`reset_container()`/`revoke_grants()`; carries `.stage` and `.suggestions`. |
 | `EXE_NAME` | Host executable name `launch()` spawns (default `"sandbox_host.exe"`). Read only: assigning to it has no effect. |
 | `set_exe_name(value)` | Changes `EXE_NAME` for later calls, e.g. `wincage.set_exe_name("myhost.exe")`. |
-| `launch_suspended(exe, args, flags, ...)` | Starts a process natively, suspended. With `sandbox_config` it launches `sandbox_config.exe_path` in an AppContainer instead, already running. Returns a `SandboxProcess`. |
+| `launch_suspended(exe, args, flags, ...)` | Starts a process natively, suspended. With `sandbox_config` it launches `exe` in an AppContainer instead, already running. It uses a copy of the config, so yours is not modified. Returns a `SandboxProcess`. |
 | `run_under_job(executable_path, ..., process, job_name, ...)` | Assigns a `SandboxProcess` to a new Job Object, resumes it on the native path, returns `(SandboxProcess, WindowsJobObject)`. |
 | `SandboxProcess` | Process handle from `launch_suspended()`/`run_under_job()`; `.poll()`, `.terminate()`, `.kill()`, `.wait()`, `.resume()`. |
 | `WindowsJobObject` | Job Object wrapper from `run_under_job()`; `.set_memory_limit()`, `.set_cpu_limit()`, `.teardown()`, `.close()`. |
@@ -337,6 +352,7 @@ wincage/                  # sandbox core
 ├── build.sh              # builds sandbox_host.exe
 ├── src/                  # sandbox_host.exe C++ source
 ├── scripts/              # runtime diagnostic PowerShell scripts
+├── licenses/             # license texts for the shipped DLLs
 ├── tests/                # regression test suite (run_tests.py)
 └── checker/              # nested diagnostic subpackage
     ├── __init__.py       # public exports
@@ -374,7 +390,6 @@ This repo has several separate things that look like "tests":
   - no device/sensor access (camera, microphone, GPS, cellular)
   
   Any target process that needs these will fail under confinement, this is Windows' own AppContainer default/deny behavior, not a wincage bug. There's currently no `SandboxConfig` option to request specific capabilities. If your workload needs network or device access, don't enable AppContainer confinement for it, Job Object limits alone remain available without this restriction. Looking into adding support for this in the backlog below
-- **With capture off, a console target that writes a lot to stdout may block.** Turn capture on with `capture_target_stdout=True` or redirect the target's output.
 - **The Qt/QPA confinement probe (`qt_qpa`) is currently disabled.** `build_tests.sh` does not build `test_qt_qpa.exe`, the wheel does not ship it, and `run_gpu_checks()` reports it as `SKIP`. The probe fails with an unresolved runtime DLL dependency (`STATUS_DLL_NOT_FOUND`), including with manually copied DLLs and `windeployqt-qt5.exe`. This does not affect wincage's core functionality or the SDL2-based checks (`sdl2_d3d11`, `sdl2_opengl`). Tracked as a backlog item below.
 
 ## Backlog
@@ -400,4 +415,9 @@ I will support this package for a time but my primary focus is [Peach 1UP](https
 
 ## License
 
-MIT. See [LICENSE](LICENSE)
+MIT covers wincage's own code. See [LICENSE](LICENSE).
+
+The wheel and sdist ship `wincage/licenses/` for the third-party DLLs:
+
+- `SDL2-LICENSE.txt` covers `SDL2.dll`.
+- `libwinpthread-COPYING.txt` covers `libwinpthread-1.dll`.

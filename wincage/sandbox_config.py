@@ -41,7 +41,9 @@ class SandboxConfig:
       denied.
     - should_revert_grants: revokes broker_files grants just before CLEANED_UP.
     - capture_target_stdout: collects stdout and stderr together in
-      SandboxHandle.target_output, held in memory until the target exits.
+      SandboxHandle.target_output, held in memory until the target exits. Off,
+      stdout is discarded and stderr is logged at DEBUG on the wincage.sandbox
+      logger. stdin is empty either way.
     - handshake_timeout_seconds: how long launch() waits for the host to report
       the target started. The broker_files grant walk counts against it. On
       timeout the host is killed and ACEs already granted stay.
