@@ -152,6 +152,7 @@ jobs:
               "wincage/scripts/*.ps1",
               "wincage/checker/src/*.cpp",
               "wincage/checker/src/build_tests.sh",
+              "wincage/licenses/*",
           ]
           errors = []
 
@@ -183,7 +184,7 @@ jobs:
           check("Root-Is-Purelib: false" in fields, "wheel: Root-Is-Purelib is not false")
           found = matching(names, ".exe", ".dll")
           check(found == BINARIES, f"wheel: unexpected or missing binaries {sorted(found ^ BINARIES)}")
-          missing = tree("wincage/scripts/*.ps1") - names
+          missing = (tree("wincage/scripts/*.ps1") | tree("wincage/licenses/*")) - names
           check(not missing, f"wheel: missing {sorted(missing)}")
           extra = matching(names, ".cpp", ".h", ".sh")
           check(not extra, f"wheel: contains sources {sorted(extra)}")
