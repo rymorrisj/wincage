@@ -20,9 +20,10 @@ import tempfile
 from pathlib import Path
 
 import wincage
+from helpers import removed_profile, unique_moniker
 
 PS = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
-MONIKER = "wincage.test.revert_grants_default_off"
+MONIKER = unique_moniker("wincage.test.revert_grants_default_off")
 
 
 def sid_present_in_acl(path: str) -> bool:
@@ -64,6 +65,7 @@ async def main() -> int:
 
         if handle.should_revert_grants is not False:
             print(f"FAIL: handle.should_revert_grants is {handle.should_revert_grants!r}, expected False")
+            await handle.terminate()
             return 1
 
         handle.on(wincage.SandboxEvent.CLEANED_UP, on_cleaned_up)
@@ -97,4 +99,6 @@ async def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    with removed_profile(MONIKER):
+        code = asyncio.run(main())
+    sys.exit(code)

@@ -70,6 +70,15 @@ static void emit_error(const std::string& stage,
     std::cout.flush();
 }
 
+// A single WriteFile, because the target shares this pipe and could otherwise
+// write between the token and the message and pass its text off as the host's.
+static void log_host(const std::string& token, const std::string& message) {
+    std::string line = "\n" + token + "sandbox_host: " + message + "\n";
+    DWORD written = 0;
+    WriteFile(GetStdHandle(STD_ERROR_HANDLE), line.data(),
+              static_cast<DWORD>(line.size()), &written, nullptr);
+}
+
 static DWORD access_to_mask(const std::wstring& access) {
     // Unknown strings fall through to read-only; sandbox.py _validate rejects them first.
     if (access == L"rw") return 0x0012019F; // FILE_GENERIC_READ | FILE_GENERIC_WRITE
@@ -97,6 +106,7 @@ struct LaunchConfig {
     DWORD parent_pid;
     bool breakaway;
     bool capture_target_stdout;
+    std::string log_token;
 };
 
 static std::vector<BrokerFile> parse_broker_files(const JVal& j) {
@@ -119,6 +129,7 @@ static LaunchConfig parse_config(const JVal& j) {
     cfg.parent_pid  = j.at("parent_pid").get<DWORD>();
     cfg.breakaway   = j.value("breakaway", false);
     cfg.capture_target_stdout = j.value("capture_target_stdout", false);
+    cfg.log_token   = j.value("log_token", std::string{});
 
     for (auto& a : j.at("args").arr) {
         cfg.args.push_back(to_wide(a.get<std::string>()));
@@ -223,8 +234,8 @@ public:
                std::string& err) {
         reset();
 
-        DWORD  count = handles.empty() ? 1 : 2;
-        SIZE_T size  = 0;
+        constexpr DWORD count = 2;
+        SIZE_T          size  = 0;
         // Fails by design with ERROR_INSUFFICIENT_BUFFER, reporting the size.
         InitializeProcThreadAttributeList(nullptr, count, 0, &size);
         buf_.assign(size, 0);
@@ -246,15 +257,13 @@ public:
             return false;
         }
 
-        if (!handles.empty()) {
-            if (!UpdateProcThreadAttribute(
-                    list_, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                    handles.data(), handles.size() * sizeof(HANDLE),
-                    nullptr, nullptr)) {
-                err = "UpdateProcThreadAttribute (HANDLE_LIST) failed ("
-                    + hex32(GetLastError()) + ")";
-                return false;
-            }
+        if (!UpdateProcThreadAttribute(
+                list_, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                handles.data(), handles.size() * sizeof(HANDLE),
+                nullptr, nullptr)) {
+            err = "UpdateProcThreadAttribute (HANDLE_LIST) failed ("
+                + hex32(GetLastError()) + ")";
+            return false;
         }
         return true;
     }
@@ -422,10 +431,11 @@ static int run_launch(const LaunchConfig& cfg) {
         }
     }
 
-    // Separate from the host's own stdout, which carries the JSON protocol.
-    HANDLE target_stdout_read  = nullptr;
-    HANDLE target_stdout_write = nullptr;
-    HANDLE target_stdin        = nullptr;
+    // The target must never hold the host's own stdout, which carries the JSON protocol.
+    HANDLE target_stdin       = nullptr;
+    HANDLE target_stdout      = nullptr;
+    HANDLE target_stderr      = nullptr;
+    HANDLE target_stdout_read = nullptr;
 
     auto close_target_stdout_read = [&target_stdout_read]() {
         if (target_stdout_read) {
@@ -434,43 +444,49 @@ static int run_launch(const LaunchConfig& cfg) {
         }
     };
 
+    auto fail_stdio = [&](const char* what) -> int {
+        DWORD error = GetLastError();
+        close_target_stdout_read();
+        close_inherit_handles();
+        emit_error("PROCESS_CREATE",
+                   std::string(what) + " failed (" + hex32(error) + ")");
+        return 1;
+    };
+
+    SECURITY_ATTRIBUTES stdio_sa = { sizeof(stdio_sa), nullptr, TRUE };
+
+    auto open_nul = [&](HANDLE& out, DWORD access) -> bool {
+        out = CreateFileW(L"NUL", access, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                          &stdio_sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (out == INVALID_HANDLE_VALUE) return false;
+        inherit_handles.push_back(out);
+        return true;
+    };
+
+    if (!open_nul(target_stdin, GENERIC_READ))
+        return fail_stdio("CreateFileW (NUL for target stdin)");
+
     if (cfg.capture_target_stdout) {
-        SECURITY_ATTRIBUTES pipe_sa = {};
-        pipe_sa.nLength        = sizeof(pipe_sa);
-        pipe_sa.bInheritHandle = TRUE;
-        if (!CreatePipe(&target_stdout_read, &target_stdout_write, &pipe_sa, 0)) {
-            close_inherit_handles();
-            emit_error("PROCESS_CREATE",
-                       "CreatePipe (target stdout) failed (" + hex32(GetLastError()) + ")");
-            return 1;
+        if (!CreatePipe(&target_stdout_read, &target_stdout, &stdio_sa, 0))
+            return fail_stdio("CreatePipe (target stdout)");
+        inherit_handles.push_back(target_stdout);
+        if (!SetHandleInformation(target_stdout_read, HANDLE_FLAG_INHERIT, 0))
+            return fail_stdio("SetHandleInformation (target stdout)");
+        target_stderr = target_stdout;
+    } else {
+        if (!open_nul(target_stdout, GENERIC_WRITE))
+            return fail_stdio("CreateFileW (NUL for target stdout)");
+        // The type check matters: a missing stderr can be INVALID_HANDLE_VALUE, which
+        // DuplicateHandle would turn into a handle to the host process for the target.
+        HANDLE host_stderr = GetStdHandle(STD_ERROR_HANDLE);
+        if (GetFileType(host_stderr) != FILE_TYPE_UNKNOWN
+            && DuplicateHandle(GetCurrentProcess(), host_stderr,
+                               GetCurrentProcess(), &target_stderr,
+                               0, TRUE, DUPLICATE_SAME_ACCESS)) {
+            inherit_handles.push_back(target_stderr);
+        } else if (!open_nul(target_stderr, GENERIC_WRITE)) {
+            return fail_stdio("CreateFileW (NUL for target stderr)");
         }
-        if (!SetHandleInformation(target_stdout_read, HANDLE_FLAG_INHERIT, 0)) {
-            CloseHandle(target_stdout_write);
-            close_target_stdout_read();
-            close_inherit_handles();
-            emit_error("PROCESS_CREATE",
-                       "SetHandleInformation (target stdout) failed (" + hex32(GetLastError()) + ")");
-            return 1;
-        }
-
-        // STARTF_USESTDHANDLES needs all three handles; NUL reads as immediate EOF.
-        SECURITY_ATTRIBUTES nul_sa = {};
-        nul_sa.nLength        = sizeof(nul_sa);
-        nul_sa.bInheritHandle = TRUE;
-        target_stdin = CreateFileW(L"NUL", GENERIC_READ,
-                                   FILE_SHARE_READ | FILE_SHARE_WRITE, &nul_sa,
-                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (target_stdin == INVALID_HANDLE_VALUE) {
-            CloseHandle(target_stdout_write);
-            close_target_stdout_read();
-            close_inherit_handles();
-            emit_error("PROCESS_CREATE",
-                       "CreateFileW (NUL for target stdin) failed (" + hex32(GetLastError()) + ")");
-            return 1;
-        }
-
-        inherit_handles.push_back(target_stdout_write);
-        inherit_handles.push_back(target_stdin);
     }
 
     SandboxEvent evt(cfg.moniker, cfg.parent_pid);
@@ -504,16 +520,12 @@ static int run_launch(const LaunchConfig& cfg) {
 
         STARTUPINFOEXW si = {};
         si.StartupInfo.cb          = sizeof(si);
-        si.StartupInfo.dwFlags     = STARTF_USESHOWWINDOW;
+        si.StartupInfo.dwFlags     = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
         si.StartupInfo.wShowWindow = SW_SHOWNORMAL;
+        si.StartupInfo.hStdInput   = target_stdin;
+        si.StartupInfo.hStdOutput  = target_stdout;
+        si.StartupInfo.hStdError   = target_stderr;
         si.lpAttributeList         = attrs.get();
-
-        if (cfg.capture_target_stdout) {
-            si.StartupInfo.dwFlags   |= STARTF_USESTDHANDLES;
-            si.StartupInfo.hStdInput  = target_stdin;
-            si.StartupInfo.hStdOutput = target_stdout_write;
-            si.StartupInfo.hStdError  = target_stdout_write;
-        }
 
         DWORD create_flags = CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT;
         if (use_custom_env) create_flags |= CREATE_UNICODE_ENVIRONMENT;
@@ -526,7 +538,7 @@ static int run_launch(const LaunchConfig& cfg) {
                 cfg.exe_path.c_str(),
                 cmdline.data(),
                 nullptr, nullptr,
-                inherit_handles.empty() ? FALSE : TRUE,
+                TRUE,
                 create_flags,
                 env_ptr,
                 working_dir,
@@ -614,26 +626,13 @@ static int run_launch(const LaunchConfig& cfg) {
     // Close our inheritable copies. The child holds inherited duplicates.
     close_inherit_handles();
 
-    DWORD resume_result = ResumeThread(pi.hThread);
-    DWORD resume_error  = GetLastError();
-    CloseHandle(pi.hThread);
-    if (resume_result == static_cast<DWORD>(-1)) {
-        std::string err = "ResumeThread failed (" + hex32(resume_error) + ")";
-        TerminateProcess(pi.hProcess, 0);
-        CloseHandle(pi.hProcess);
-        close_target_stdout_read();
-        emit_error("PROCESS_CREATE", err);
-        return 1;
-    }
-
     // A duplicated handle rather than a pid, which could be reused before Python
     // opens it. Access covers only terminate, poll/wait and job assignment.
     HANDLE parent_for_dup = OpenProcess(PROCESS_DUP_HANDLE, FALSE, cfg.parent_pid);
     if (!parent_for_dup) {
         std::string err = "OpenProcess(parent, PROCESS_DUP_HANDLE) failed ("
             + hex32(GetLastError()) + ")";
-        TerminateProcess(pi.hProcess, 0);
-        CloseHandle(pi.hProcess);
+        kill_process();
         close_target_stdout_read();
         emit_error("PROCESS_CREATE", err);
         return 1;
@@ -650,8 +649,7 @@ static int run_launch(const LaunchConfig& cfg) {
     CloseHandle(parent_for_dup);
     if (!dup_ok) {
         std::string err = "DuplicateHandle to parent failed (" + hex32(dup_error) + ")";
-        TerminateProcess(pi.hProcess, 0);
-        CloseHandle(pi.hProcess);
+        kill_process();
         close_target_stdout_read();
         emit_error("PROCESS_CREATE", err);
         return 1;
@@ -659,6 +657,7 @@ static int run_launch(const LaunchConfig& cfg) {
 
     std::string evt_name = to_utf8(evt.name());
 
+    // Sent while the target is still suspended, so nothing it does can precede it.
     std::cout << JsonOut()
         .set("sid",            sid_to_string(container.sid()))
         .set("pid",            static_cast<long long>(pi.dwProcessId))
@@ -668,21 +667,36 @@ static int run_launch(const LaunchConfig& cfg) {
         .dump() << "\n";
     std::cout.flush();
 
+    DWORD resume_result = ResumeThread(pi.hThread);
+    DWORD resume_error  = GetLastError();
+    CloseHandle(pi.hThread);
+    if (resume_result == static_cast<DWORD>(-1)) {
+        job.terminate(1);
+        CloseHandle(pi.hProcess);
+        close_target_stdout_read();
+        emit_error("PROCESS_CREATE",
+                   "ResumeThread failed (" + hex32(resume_error) + ")");
+        evt.signal();
+        return 1;
+    }
+
     // "started" is already reported, so a watchdog setup failure cannot abort the
     // launch; it only loses parent-death teardown.
     HANDLE parent_handle = OpenProcess(SYNCHRONIZE, FALSE, cfg.parent_pid);
     DWORD  parent_error  = GetLastError();
     HANDLE done_event    = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    DWORD  done_error    = GetLastError();
     bool watchdog_usable = (parent_handle != nullptr) && (done_event != nullptr);
     if (!parent_handle) {
-        std::cerr << "sandbox_host: OpenProcess(parent_pid=" << cfg.parent_pid
-                  << ") failed (" << hex32(parent_error)
-                  << "); parent-death detection disabled for this launch.\n";
+        log_host(cfg.log_token,
+                 "OpenProcess(parent_pid=" + std::to_string(cfg.parent_pid)
+                     + ") failed (" + hex32(parent_error)
+                     + "); parent-death detection disabled for this launch.");
     }
     if (!done_event) {
-        std::cerr << "sandbox_host: CreateEventW(done_event) failed ("
-                  << hex32(GetLastError())
-                  << "); parent-death detection disabled for this launch.\n";
+        log_host(cfg.log_token,
+                 "CreateEventW(done_event) failed (" + hex32(done_error)
+                     + "); parent-death detection disabled for this launch.");
     }
 
     Watchdog watchdog(parent_handle, done_event);
@@ -714,9 +728,9 @@ static int run_launch(const LaunchConfig& cfg) {
     watchdog.stop();
 
     if (watchdog_usable && wait_result == WAIT_FAILED) {
-        std::cerr << "sandbox_host: WaitForMultipleObjects failed ("
-                  << hex32(wait_error)
-                  << "); falling back to a direct wait on the child process.\n";
+        log_host(cfg.log_token,
+                 "WaitForMultipleObjects failed (" + hex32(wait_error)
+                     + "); falling back to a direct wait on the child process.");
         wait_result = WaitForSingleObject(pi.hProcess, INFINITE);
         wait_error  = GetLastError();
     }

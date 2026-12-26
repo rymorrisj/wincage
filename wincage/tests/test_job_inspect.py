@@ -13,11 +13,14 @@ Run from the repo root after `pip install -e .`:
 import asyncio
 
 import wincage
+from helpers import removed_profile, unique_moniker
+
+MONIKER = unique_moniker("wincage.test.job_inspect")
 
 
 async def main() -> None:
     config = wincage.SandboxConfig(
-        moniker="wincage.test.job_inspect",
+        moniker=MONIKER,
         exe_path=r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
         args=["-NoProfile", "-Command", "Start-Sleep -Seconds 60"],
         cpu_max_rate=20,
@@ -43,8 +46,13 @@ async def main() -> None:
     handle.on(wincage.SandboxEvent.STARTED, on_started)
     handle.on(wincage.SandboxEvent.CLEANED_UP, on_cleaned_up)
 
-    await done.wait()
+    try:
+        await done.wait()
+    finally:
+        # Ctrl+C lands here with the target still running.
+        await handle.terminate()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    with removed_profile(MONIKER):
+        asyncio.run(main())

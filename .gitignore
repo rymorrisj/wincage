@@ -26,6 +26,9 @@ wincage/checker/src/test_sdl2_opengl.exe
 wincage/checker/src/SDL2.dll
 wincage/checker/src/libwinpthread-1.dll
 
+# Local build log
+wincage/build_output.txt
+
 # Test / coverage
 .pytest_cache/
 .coverage

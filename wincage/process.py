@@ -2,9 +2,9 @@
 Suspended process launch and Job Object assignment. wincage's two public
 entry points for the native, non-AppContainer launch path.
 
-- ``launch_suspended`` starts a target process, natively via
-  CreateProcessW or inside an AppContainer via the sandbox package, with
-  its main thread suspended.
+- ``launch_suspended`` starts a target process: natively via CreateProcessW
+  with its main thread suspended, or inside an AppContainer, where
+  sandbox_host.exe resumes it.
 - ``run_under_job`` creates a Windows Job Object, optionally applies
   CPU/memory limits to it, and assigns the suspended process. Retries
   once with CREATE_BREAKAWAY_FROM_JOB if the first assignment hits
@@ -18,6 +18,7 @@ configuration themselves.
 
 import ctypes
 import ctypes.wintypes
+import dataclasses
 import logging
 import os
 import subprocess
@@ -34,10 +35,14 @@ from .win32_types import (
 from . import sandbox as _sandbox
 from .sandbox_config import SandboxConfig
 from .sandbox_error import SandboxError
+from .sandbox_event import SandboxStage
 from .sandbox_process import SandboxProcess
 from .job import WindowsJobObject
 
 logger = logging.getLogger(__name__)
+
+# A host's cleanup can include one full revoke. The rest is margin.
+_CLEANUP_TIMEOUT_SECONDS = _sandbox._REVOKE_TIMEOUT_SECONDS + 15
 
 
 def _launch_native(
@@ -111,15 +116,14 @@ def _launch_in_container(
         executable_path, cwd, creation_flags, args,
     )
 
-    if cwd is not None:
-        sandbox_config.working_dir = cwd
-
-    sandbox_config.args = list(args)
-
-    if creation_flags & _CREATE_BREAKAWAY_FROM_JOB:
-        sandbox_config.breakaway = True
-
-    sandbox_handle = _sandbox.launch(sandbox_config)
+    config = dataclasses.replace(
+        sandbox_config,
+        exe_path=executable_path,
+        args=list(args),
+        working_dir=sandbox_config.working_dir if cwd is None else cwd,
+        breakaway=sandbox_config.breakaway or bool(creation_flags & _CREATE_BREAKAWAY_FROM_JOB),
+    )
+    sandbox_handle = _sandbox.launch(config)
 
     # Claims ownership: once this is None, SandboxHandle will not close it. Never
     # wait for CLEANED_UP under this lock, since firing CLEANED_UP takes it too.
@@ -162,7 +166,9 @@ def launch_suspended(
     With sandbox_config=None, launches natively via CreateProcessW
     (CREATE_SUSPENDED). With a SandboxConfig, launches inside an
     AppContainer, which resumes the process itself inside sandbox_host.exe
-    after applying its own Job Object limits.
+    after applying its own Job Object limits. There exe, args and a non-None cwd
+    replace those fields in a copy of the config, and the only flag honored is
+    CREATE_BREAKAWAY_FROM_JOB.
     """
     if sandbox_config is not None:
         return _launch_in_container(exe, args, flags, sandbox_config, cwd=cwd)
@@ -200,6 +206,9 @@ def run_under_job(
 
     On Job Object assignment failure, *process* is terminated and the
     launch is aborted; there is no unsandboxed fallback.
+
+    The breakaway retry first waits for a container target's cleanup, up to
+    45 seconds, and raises SandboxError at stage CLEANUP if it does not finish.
     """
     container_enabled = sandbox_config is not None
 
@@ -255,15 +264,13 @@ def run_under_job(
         _needs_breakaway_retry = True
 
     if _needs_breakaway_retry:
+        cleaned_up = True
         if process.sandbox_handle is not None:
             stub = process.sandbox_handle
             try:
-                if not stub._terminate_blocking(timeout=5.0):
-                    logger.error(
-                        "sandbox_host stub did not clean up within timeout for pid=%s "
-                        "during breakaway retry teardown", process.pid,
-                    )
+                cleaned_up = stub._terminate_blocking(timeout=_CLEANUP_TIMEOUT_SECONDS)
             except Exception as exc:
+                cleaned_up = False
                 logger.error(
                     "stub termination failed for pid=%s during breakaway retry teardown: %s",
                     process.pid, exc,
@@ -276,6 +283,13 @@ def run_under_job(
         except Exception as exc:
             logger.error("kill failed for pid=%s during breakaway retry teardown: %s", process.pid, exc)
         try:
+            if not cleaned_up:
+                # The relaunch shares the moniker, so a late revoke would strip its grants.
+                raise SandboxError(
+                    f"Breakaway retry abandoned for {executable_path}: cleanup of the "
+                    f"first target (pid {process.pid}) did not finish",
+                    SandboxStage.CLEANUP,
+                )
             process = launch_suspended(
                 executable_path, args,
                 base_flags | _CREATE_BREAKAWAY_FROM_JOB,

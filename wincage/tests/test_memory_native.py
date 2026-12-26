@@ -1,45 +1,64 @@
 """
-This script runs the workload and limit through process.py's launch_suspended()/run_under_job(), 
-which assign the Job Object directly with no AppContainer. If this one dies early
-and the AppContainer one doesn't, AppContainer confinement itself is
-implicated. If this one also fails to die, the Job Object limit itself
-is the shared cause.
+Memory cap on the native path: launch_suspended() and run_under_job() assign the
+Job Object with no AppContainer. If the cap holds here but not in
+test_job_limits.py, AppContainer confinement is implicated. If it fails in both,
+the Job Object limit itself is the shared cause.
 
 Run from the repo root after `pip install -e .`:
-    python test_memory_native.py
+    python wincage/tests/test_memory_native.py
 """
 
+import ctypes
+import os
 import sys
-import time
+import tempfile
+from pathlib import Path
 
+from helpers import (
+    CHUNK_MB,
+    CHUNKS,
+    LIMIT_MB,
+    PS,
+    memory_verdict,
+    memory_workload,
+    open_for_peak,
+    peak_commit_mb,
+)
 from wincage.process import launch_suspended, run_under_job
 
-PS = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
-
-PS_COMMAND = (
-    "$ErrorActionPreference = 'Stop'; "
-    "$held = New-Object 'byte[][]' 20; "
-    "for ($i=0; $i -lt 20; $i++) { "
-    "$held[$i] = New-Object byte[] (50MB); "
-    "for ($j=0; $j -lt $held[$i].Length; $j += 4096) { $held[$i][$j] = 1 }; "
-    "Start-Sleep -Milliseconds 300 }; "
-    "Write-Output 'completed all allocations'"
-)
+# The ceiling shows the cap held, with slack for this path.
+PEAK_CEILING_MB = LIMIT_MB + 5
 
 
 def main() -> int:
     print("==== Native (non-AppContainer) memory cap test ====")
-    print("Launching via launch_suspended() + run_under_job(), memory_limit_mb=100,")
-    print("same held-rooted 20x50MB workload as test_job_limits.py's AppContainer test.")
+    print(f"Launching via launch_suspended() + run_under_job(), memory_limit_mb={LIMIT_MB},")
+    print(f"holding up to {CHUNKS} chunks of {CHUNK_MB} MB until an allocation fails.")
 
-    args = ["-NoProfile", "-Command", PS_COMMAND]
+    fd, name = tempfile.mkstemp(prefix="wincage_memory_native_", suffix=".log")
+    os.close(fd)
+    log = Path(name)
+    try:
+        return run_check(log)
+    finally:
+        log.unlink(missing_ok=True)
+
+
+def run_check(log: Path) -> int:
+    path = str(log).replace("'", "''")
+    command = memory_workload(lambda word: f"[IO.File]::AppendAllText('{path}', '{word} ')")
+    args = ["-NoProfile", "-Command", command]
 
     # sandbox_config=None selects the native CreateProcessW path, not the
     # AppContainer path
     process = launch_suspended(PS, args, flags=0, cwd=None, sandbox_config=None)
 
-    t0 = time.monotonic()
+    job_object = None
+    peak_handle = None
     try:
+        # Opened while still suspended, so the peak stays readable after the exit.
+        pid = process.pid
+        peak_handle = open_for_peak(pid)
         # apply_limits=True because no sandbox_host.exe set the caps here.
         process, job_object = run_under_job(
             executable_path=PS,
@@ -48,7 +67,7 @@ def main() -> int:
             cwd=None,
             process=process,
             job_name="wincage.test.memory_native",
-            memory_limit_mb=100,
+            memory_limit_mb=LIMIT_MB,
             cpu_limit_percent=80,
             apply_limits=True,
             cpu_min_rate_percent=5,
@@ -56,28 +75,32 @@ def main() -> int:
             skip_memory_limit=False,
             sandbox_config=None,
         )
-    except Exception as exc:
-        print(f"    FAIL: run_under_job raised: {exc}")
-        return 1
-
-    try:
+        # A breakaway retry inside run_under_job replaces the process.
+        if process.pid != pid:
+            ctypes.windll.kernel32.CloseHandle(peak_handle)
+            peak_handle = None
+            peak_handle = open_for_peak(process.pid)
         exit_code = process.wait(timeout_ms=15_000)
+        peak_mb = peak_commit_mb(peak_handle)
     except Exception as exc:
-        print(f"    FAIL: wait() raised: {exc}")
-        job_object.teardown()
+        print(f"    FAIL: launch, wait or query raised: {exc}")
         return 1
+    finally:
+        # Both calls do nothing once wait() has seen the exit.
+        process.kill()
+        process.wait()
+        if job_object is not None:
+            job_object.teardown()
+        if peak_handle:
+            ctypes.windll.kernel32.CloseHandle(peak_handle)
 
-    elapsed = time.monotonic() - t0
-    job_object.teardown()
+    failures = memory_verdict(log.read_text(), exit_code, peak_mb, PEAK_CEILING_MB)
 
-    print(f"    Exit code: {exit_code}")
-    print(f"    Time to exit: {elapsed:.2f}s (unconstrained would be ~6s)")
-
-    if elapsed < 4.0:
-        print("    RESULT: died early -> memory limit WAS enforced on the native path.")
-        return 0
-    print("    RESULT: ran close to ~6s -> memory limit was NOT enforced on the native path either.")
-    return 1
+    if failures:
+        print(f"    FAIL: {'; '.join(failures)}.")
+        return 1
+    print("    PASS: the memory limit was enforced on the native path.")
+    return 0
 
 
 if __name__ == "__main__":

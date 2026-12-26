@@ -164,6 +164,9 @@ _wt = ctypes.wintypes
 _kernel32.OpenProcess.argtypes = [_wt.DWORD, _wt.BOOL, _wt.DWORD]
 _kernel32.OpenProcess.restype = _wt.HANDLE
 
+_kernel32.GetProcessId.argtypes = [_wt.HANDLE]
+_kernel32.GetProcessId.restype = _wt.DWORD
+
 _kernel32.OpenEventW.argtypes = [_wt.DWORD, _wt.BOOL, _wt.LPCWSTR]
 _kernel32.OpenEventW.restype = _wt.HANDLE
 

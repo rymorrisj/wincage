@@ -10,9 +10,10 @@ import asyncio
 import sys
 
 import wincage
+from helpers import removed_profile, unique_moniker
 
 PS = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
-MONIKER = "wincage.test.capture_large_output"
+MONIKER = unique_moniker("wincage.test.capture_large_output")
 
 _BLOCK = "0123456789"
 _REPEAT_COUNT = 500_000
@@ -71,4 +72,6 @@ async def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    with removed_profile(MONIKER):
+        code = asyncio.run(main())
+    sys.exit(code)

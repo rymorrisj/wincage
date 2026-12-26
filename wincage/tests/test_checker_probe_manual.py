@@ -24,10 +24,11 @@ import sys
 import threading
 import time
 
+from helpers import unique_moniker
 from wincage.checker.checker import _run_one
 from wincage.checker.results import CheckResult, CheckStatus
 
-MONIKER_PREFIX = "wincage.test.checker_probe_manual"
+MONIKER_PREFIX = unique_moniker("wincage.test.checker_probe_manual")
 CHECK_NAME = "sdl2_opengl"
 EXE_NAME = "test_sdl2_opengl.exe"
 PASS_MESSAGE = "OpenGL 4.5 core context created via WGL inside AppContainer"

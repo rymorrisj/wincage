@@ -9,7 +9,7 @@ version = "0.2.0"
 description = "Windows AppContainer + Job Object process sandbox, driven by a separate C++ helper process for crash-fault containment, plus a diagnostic capability-probe package."
 readme = "README.md"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "wincage/licenses/*"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -37,5 +37,5 @@ include-package-data = false
 # Wheel files only. MANIFEST.in keeps the binaries out of the sdist, so build the
 # wheel from the tree, not from the sdist.
 [tool.setuptools.package-data]
-wincage = ["sandbox_host.exe", "scripts/*.ps1"]
+wincage = ["sandbox_host.exe", "scripts/*.ps1", "licenses/*"]
 "wincage.checker" = ["src/*.exe", "src/*.dll"]

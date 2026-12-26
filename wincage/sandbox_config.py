@@ -39,12 +39,16 @@ class SandboxConfig:
     - breakaway: starts the target outside the job it would inherit from the
       caller. Without it the host still retries this way if job assignment is
       denied.
-    - should_revert_grants: revokes broker_files grants just before CLEANED_UP.
+    - should_revert_grants: revokes broker_files grants just before CLEANED_UP, or
+      before a failed launch() raises.
     - capture_target_stdout: collects stdout and stderr together in
-      SandboxHandle.target_output, held in memory until the target exits.
+      SandboxHandle.target_output, held in memory until the target exits. Off,
+      stdout is discarded and stderr is logged at DEBUG on the wincage.sandbox
+      logger. stdin is empty either way.
     - handshake_timeout_seconds: how long launch() waits for the host to report
       the target started. The broker_files grant walk counts against it. On
-      timeout the host is killed and ACEs already granted stay.
+      timeout the host is killed. ACEs already granted stay unless
+      should_revert_grants is set.
     """
     moniker: str
     exe_path: str

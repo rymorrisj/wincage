@@ -22,8 +22,9 @@ import tempfile
 from pathlib import Path
 
 import wincage
+from helpers import removed_profile, unique_moniker
 
-MONIKER = "wincage.test.reparse_exclusion"
+MONIKER = unique_moniker("wincage.test.reparse_exclusion")
 
 
 def sid_present_in_acl(path: str) -> bool:
@@ -35,6 +36,14 @@ def sid_present_in_acl(path: str) -> bool:
 
 async def main() -> int:
     root = Path(tempfile.mkdtemp(prefix="wincage_reparse_test_"))
+    try:
+        return await run_check(root)
+    finally:
+        # rmtree removes the junction itself and does not follow it.
+        shutil.rmtree(root, ignore_errors=True)
+
+
+async def run_check(root: Path) -> int:
     granted_dir = root / "granted"
     outside_dir = root / "outside_target"
     junction_path = granted_dir / "link_to_outside"
@@ -78,7 +87,12 @@ async def main() -> int:
 
     handle = wincage.launch(config)
     handle.on(wincage.SandboxEvent.CLEANED_UP, on_cleaned_up)
-    await asyncio.wait_for(done.wait(), timeout=30)
+    try:
+        await asyncio.wait_for(done.wait(), timeout=30)
+    except asyncio.TimeoutError:
+        # A live target holds its working directory open and blocks the rmtree.
+        await handle.terminate()
+        raise
 
     granted_has_ace = sid_present_in_acl(str(granted_dir))
     real_file_has_ace = sid_present_in_acl(str(granted_dir / "real_file.txt"))
@@ -101,9 +115,10 @@ async def main() -> int:
         if not granted_has_ace or not real_file_has_ace:
             print("  The grant didn't even land on the intended tree, check that separately.")
 
-    shutil.rmtree(root, ignore_errors=True)
     return 0 if passed else 1
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    with removed_profile(MONIKER):
+        code = asyncio.run(main())
+    sys.exit(code)

@@ -13,9 +13,10 @@ import logging
 import sys
 
 import wincage
+from helpers import removed_profile, unique_moniker
 
 PS = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
-MONIKER = "wincage.test.handshake_unaffected"
+MONIKER = unique_moniker("wincage.test.handshake_unaffected")
 EXPECTED_TEXT = "HANDSHAKE_CHECK_OK"
 
 
@@ -103,4 +104,6 @@ async def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    with removed_profile(MONIKER):
+        code = asyncio.run(main())
+    sys.exit(code)
