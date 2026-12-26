@@ -11,6 +11,7 @@ Run from the repo root after `pip install -e .`:
 
 import asyncio
 import logging
+import os
 import subprocess
 import sys
 import time
@@ -19,7 +20,7 @@ import wincage
 
 
 class _CaptureHandler(logging.Handler):
-    """Collects sandbox_host.exe's stderr, which sandbox.py logs at DEBUG."""
+    """Collects wincage.sandbox log records, including the target's stderr at DEBUG."""
 
     def __init__(self):
         super().__init__(level=logging.DEBUG)
@@ -67,13 +68,39 @@ async def launch_tracked(config: wincage.SandboxConfig):
     return handle, pid_box, done
 
 
+async def sample_cpu(pid_box: dict) -> tuple[float, float] | None:
+    """Wall and CPU seconds of the target over the sampling window, or None on failure."""
+    await asyncio.sleep(2.0)  # let it actually start spinning
+    if "pid" not in pid_box:
+        print("    FAIL: never saw STARTED, no pid to sample.")
+        return None
+
+    pid = pid_box["pid"]
+    t0 = time.monotonic()
+    c0 = get_cpu_ticks(pid)
+    if c0 is None:
+        print("    FAIL: process gone before first sample.")
+        return None
+
+    await asyncio.sleep(4.0)
+
+    t1 = time.monotonic()
+    c1 = get_cpu_ticks(pid)
+    if c1 is None:
+        print("    FAIL: process exited before the second sample.")
+        return None
+
+    return t1 - t0, (c1 - c0) / 1e7
+
+
 async def test_cpu_cap() -> bool:
+    cores = os.cpu_count()
     print("\n==== CPU cap test ====")
     print("cpu_max_rate is a percentage of TOTAL system CPU capacity across")
-    print("all cores, not per-core. A single thread on an 8-core machine")
-    print("can only ever use ~12.5% system-wide, which is already under a")
-    print("20% cap, so a single-threaded workload can never test this.")
-    print("Spawning 8 parallel busy loops (one per core) to actually")
+    print("all cores, not per-core. A single thread can use at most one core,")
+    print("which on 5 or more cores is already within a 20% cap, so a")
+    print("single-threaded workload cannot test this.")
+    print(f"Spawning {cores} parallel busy loops (one per core) to actually")
     print("attempt exceeding the cap, capped at cpu_max_rate=20...")
 
     config = wincage.SandboxConfig(
@@ -82,15 +109,16 @@ async def test_cpu_cap() -> bool:
         args=["-NoProfile", "-Command",
               # Not Add-Type: it spawns a compiler and writes temp files,
               # which fails under this AppContainer.
-              "$pool = [runspacefactory]::CreateRunspacePool(1, 8); "
+              f"$n = {cores}; "
+              "$pool = [runspacefactory]::CreateRunspacePool(1, $n); "
               "$pool.Open(); "
               "$work = { "
               "$sw = [Diagnostics.Stopwatch]::StartNew(); "
               "$x = 1.0000001; "
-              "while ($sw.Elapsed.TotalSeconds -lt 6) { "
+              "while ($sw.Elapsed.TotalSeconds -lt 60) { "
               "for ($i = 0; $i -lt 2000000; $i++) { $x = $x * 1.0000001 } } "
               "}; "
-              "$handles = 1..8 | ForEach-Object { "
+              "$handles = 1..$n | ForEach-Object { "
               "$ps = [powershell]::Create(); "
               "$ps.RunspacePool = $pool; "
               "$ps.AddScript($work) | Out-Null; "
@@ -99,45 +127,28 @@ async def test_cpu_cap() -> bool:
               "$pool.Close()"],
         cpu_max_rate=20,
         cpu_min_rate=5,
-        memory_limit_mb=256,
+        # Room for one runspace per core on machines with many cores.
+        memory_limit_mb=1024,
     )
 
-    handle, pid_box, done = await launch_tracked(config)
-    await asyncio.sleep(0.5)  # let it actually start spinning
-    if "pid" not in pid_box:
-        print("    FAIL: never saw STARTED, no pid to sample.")
-        return False
-
-    pid = pid_box["pid"]
-    t0 = time.monotonic()
-    c0 = get_cpu_ticks(pid)
-    if c0 is None:
-        print("    FAIL: process gone before first sample.")
-        return False
-
-    await asyncio.sleep(4.0)
-
-    t1 = time.monotonic()
-    c1 = get_cpu_ticks(pid)
-    if c1 is None:
-        print("    Process exited before second sample, sampling what we have.")
-        c1 = c0
-
-    wall_elapsed = t1 - t0
-    cpu_elapsed_seconds = (c1 - c0) / 1e7
-    observed_pct = (cpu_elapsed_seconds / wall_elapsed) * 100 if wall_elapsed > 0 else 0
-
+    handle, pid_box, _ = await launch_tracked(config)
     try:
-        await asyncio.wait_for(done.wait(), timeout=10)
-    except asyncio.TimeoutError:
+        sample = await sample_cpu(pid_box)
+    finally:
+        # The busy loops far outlast the sampling, so end them here.
         await handle.terminate()
+    if sample is None:
+        return False
+
+    wall_elapsed, cpu_elapsed_seconds = sample
+    observed_pct = (cpu_elapsed_seconds / wall_elapsed) * 100 if wall_elapsed > 0 else 0
 
     print(f"    Wall time sampled:   {wall_elapsed:.2f}s")
     print(f"    CPU time consumed:   {cpu_elapsed_seconds:.2f}s (summed across all threads)")
-    print(f"    Observed CPU usage:  {observed_pct:.1f}%  (cap is 20% of 8 cores ~ 160%; uncapped ~ 800%)")
+    print(f"    Observed CPU usage:  {observed_pct:.1f}%  (cap is 20% of {cores} cores ~ {20 * cores}%; uncapped ~ {100 * cores}%)")
 
-    # On 8 cores a working cap lands near 160% and an ignored one near 800%.
-    passed = observed_pct < 400
+    # 100% is one core. A working cap lands near 20*cores, an ignored one near 100*cores.
+    passed = observed_pct < 50 * cores
     print(f"    {'PASS' if passed else 'FAIL'}: {'usage lands near the expected capped value, cap appears to be limiting CPU usage' if passed else 'usage lands near the uncapped value, cap does not appear to be applying'}")
     return passed
 
@@ -203,9 +214,9 @@ async def test_memory_cap() -> bool:
     else:
         print("    EXITED payload: never observed (handle may have gone straight to CLEANED_UP).")
 
-    print("    sandbox_host.exe stderr captured during this test (target process's own")
-    print("    stdout/stderr is not piped anywhere in the current library, only its")
-    print("    relayed exit_code above is observable):")
+    print("    wincage.sandbox log captured during this test. With capture off, the")
+    print("    target's stderr is logged at DEBUG as 'target stderr' lines and its")
+    print("    stdout is discarded:")
     if capture_handler.records:
         for line in capture_handler.records:
             print(f"      {line}")
@@ -242,6 +253,7 @@ async def test_kill_on_close() -> bool:
 
     if "pid" not in pid_box:
         print("    FAIL: never saw STARTED, no pid to check.")
+        await handle.terminate()
         return False
 
     pid = pid_box["pid"]

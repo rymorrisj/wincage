@@ -2,9 +2,9 @@
 Suspended process launch and Job Object assignment. wincage's two public
 entry points for the native, non-AppContainer launch path.
 
-- ``launch_suspended`` starts a target process, natively via
-  CreateProcessW or inside an AppContainer via the sandbox package, with
-  its main thread suspended.
+- ``launch_suspended`` starts a target process: natively via CreateProcessW
+  with its main thread suspended, or inside an AppContainer, where
+  sandbox_host.exe resumes it.
 - ``run_under_job`` creates a Windows Job Object, optionally applies
   CPU/memory limits to it, and assigns the suspended process. Retries
   once with CREATE_BREAKAWAY_FROM_JOB if the first assignment hits
@@ -18,6 +18,7 @@ configuration themselves.
 
 import ctypes
 import ctypes.wintypes
+import dataclasses
 import logging
 import os
 import subprocess
@@ -111,15 +112,14 @@ def _launch_in_container(
         executable_path, cwd, creation_flags, args,
     )
 
-    if cwd is not None:
-        sandbox_config.working_dir = cwd
-
-    sandbox_config.args = list(args)
-
-    if creation_flags & _CREATE_BREAKAWAY_FROM_JOB:
-        sandbox_config.breakaway = True
-
-    sandbox_handle = _sandbox.launch(sandbox_config)
+    config = dataclasses.replace(
+        sandbox_config,
+        exe_path=executable_path,
+        args=list(args),
+        working_dir=sandbox_config.working_dir if cwd is None else cwd,
+        breakaway=sandbox_config.breakaway or bool(creation_flags & _CREATE_BREAKAWAY_FROM_JOB),
+    )
+    sandbox_handle = _sandbox.launch(config)
 
     # Claims ownership: once this is None, SandboxHandle will not close it. Never
     # wait for CLEANED_UP under this lock, since firing CLEANED_UP takes it too.
@@ -162,7 +162,9 @@ def launch_suspended(
     With sandbox_config=None, launches natively via CreateProcessW
     (CREATE_SUSPENDED). With a SandboxConfig, launches inside an
     AppContainer, which resumes the process itself inside sandbox_host.exe
-    after applying its own Job Object limits.
+    after applying its own Job Object limits. There exe, args and a non-None cwd
+    replace those fields in a copy of the config, and the only flag honored is
+    CREATE_BREAKAWAY_FROM_JOB.
     """
     if sandbox_config is not None:
         return _launch_in_container(exe, args, flags, sandbox_config, cwd=cwd)
